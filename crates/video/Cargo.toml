@@ -1,0 +1,15 @@
+[package]
+name = "video"
+description = "tvtunerlink's headless video engine: MPEG-TS demux, MPEG-2/H.264 decode, deinterlace, AC-3, A/V sync"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["codec", "format", "software-scaling", "filter"] }
+log = "=0.4.35"
+thiserror = "=2.0.21"
