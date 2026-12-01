@@ -1,0 +1,5 @@
+/target
+/docs
+/.claude/settings.local.json
+/testdata/clips
+.DS_Store
