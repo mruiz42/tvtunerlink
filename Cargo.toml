@@ -13,3 +13,8 @@ authors = ["mruiz42"]
 [profile.release]
 strip = true
 lto = "thin"
+
+# The NV12 packing and audio loops are per-pixel/per-sample Rust: without optimisation,
+# debug builds can't keep up with 1080i59.94 in real time (dev runs and e2e tests).
+[profile.dev.package.video]
+opt-level = 2

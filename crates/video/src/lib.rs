@@ -18,10 +18,14 @@ pub mod audio;
 pub mod decoder;
 pub mod deint;
 pub mod demux;
+pub mod player;
+pub mod sync;
 
 pub use audio::{AudioDecoder, Pcm};
 pub use decoder::VideoPipeline;
 pub use demux::{DemuxPacket, Demuxer, PacketKind, Track};
+pub use player::{Player, PlayerEvent, PlayerOpts, StopReason};
+pub use sync::{AudioOut, ClockMode, Presenter};
 
 /// Video codec of a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
