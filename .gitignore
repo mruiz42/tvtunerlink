@@ -1,5 +1,9 @@
 /target
+/dist
+/ffmpeg-dist
 /docs
-/.claude/settings.local.json
 /testdata/clips
+/.claude/settings.local.json
+*.ppm
+shot*.json
 .DS_Store

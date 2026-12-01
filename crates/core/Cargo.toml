@@ -1,0 +1,19 @@
+[package]
+name = "tvtunerlink-core"
+description = "HDHomeRun device HTTP API and live stream client for tvtunerlink (no GUI, no FFmpeg)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+ureq = { version = "=3.5.2", default-features = false, features = ["json"] }
+thiserror = "=2.0.21"
+log = "=0.4.35"
+
+[dev-dependencies]
+fake-tuner = { path = "../fake-tuner" }

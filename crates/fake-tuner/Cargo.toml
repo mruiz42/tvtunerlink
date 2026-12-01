@@ -1,0 +1,13 @@
+[package]
+name = "fake-tuner"
+description = "Test fixture: a fake HDHomeRun tuner (JSON API + paced MPEG-TS streams) for tvtunerlink's tests"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json = "=1.0.154"
