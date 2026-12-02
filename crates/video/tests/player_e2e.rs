@@ -317,3 +317,47 @@ fn stopping_frees_the_tuner_at_once() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn switching_the_audio_track_keeps_video_going() {
+    let Some(dir) = clips_dir() else { return };
+    let h = fake(&dir);
+    let mut r = start(&h, "1.1", PlayerOpts::default());
+    r.run_for(Duration::from_secs(3));
+    assert!(r.audio.playing(), "audio before the switch");
+    let shown_before = r.shown.len();
+    let t = Instant::now();
+    r.player.set_track(1);
+    // Wait for the ring to drop the old track, then measure until sound is back.
+    let mut silent_seen = false;
+    let mut back = None;
+    while t.elapsed() < Duration::from_secs(2) {
+        r.run_for(Duration::from_millis(5));
+        if !r.audio.playing() {
+            silent_seen = true;
+        } else if silent_seen {
+            back = Some(t.elapsed());
+            break;
+        }
+    }
+    r.run_for(Duration::from_secs(1));
+    let tracks = r.events.iter().rev().find_map(|(_, e)| match e {
+        PlayerEvent::Tracks { track, .. } => Some(*track),
+        _ => None,
+    });
+    let gap = r
+        .shown
+        .windows(2)
+        .skip(shown_before.saturating_sub(1))
+        .map(|w| w[1].at - w[0].at)
+        .max()
+        .unwrap();
+    eprintln!("sound back after {back:?}, worst picture gap {gap:?}, track {tracks:?}");
+    assert_eq!(tracks, Some(Some(1)));
+    assert!(silent_seen, "the ring was flushed");
+    assert!(
+        back.is_some_and(|b| b < Duration::from_millis(300)),
+        "{back:?}"
+    );
+    assert!(gap < Duration::from_millis(100), "video paused for {gap:?}");
+}

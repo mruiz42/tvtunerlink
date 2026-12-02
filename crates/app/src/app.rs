@@ -17,6 +17,29 @@ use crate::jobs::Job;
 use crate::playback::{Playback, PlaybackOpts};
 use crate::settings::{STORAGE_KEY, Settings};
 
+/// Keys pressed this frame.
+struct Keys {
+    up: bool,
+    down: bool,
+    page_up: bool,
+    page_down: bool,
+    enter: bool,
+    esc: bool,
+    backspace: bool,
+    find: bool,
+    mute: bool,
+    louder: bool,
+    quieter: bool,
+    track: bool,
+    fullscreen: bool,
+    stop: bool,
+}
+
+/// The audio-delay setting's range, ms.
+const AUDIO_DELAY_RANGE: std::ops::RangeInclusive<i32> = -500..=500;
+/// In full screen the panels come back on a mouse move, for this long.
+const PANELS_LINGER: Duration = Duration::from_secs(3);
+
 pub struct Screenshot {
     pub path: PathBuf,
     pub at: Instant,
@@ -64,6 +87,13 @@ pub struct App {
     autoplay: Option<String>,
     playback: Playback,
     ctx: egui::Context,
+    /// The channel watched before the current one.
+    previous: Option<String>,
+    fullscreen: bool,
+    /// ch± is being held/repeated (previous channel stays the one before the run).
+    stepping: bool,
+    last_pointer_move: Instant,
+    settings_open: bool,
     screenshot: Option<Screenshot>,
 }
 
@@ -92,6 +122,7 @@ impl App {
                 deinterlace,
                 language: settings.language.clone(),
                 forced_track: args.audio_track,
+                sound: true,
             },
             Instant::now(),
         );
@@ -118,6 +149,11 @@ impl App {
             screenshot,
             playback,
             ctx: cc.egui_ctx.clone(),
+            previous: None,
+            fullscreen: false,
+            stepping: false,
+            last_pointer_move: Instant::now(),
+            settings_open: false,
         })
     }
 
@@ -216,6 +252,11 @@ impl App {
     /// Play a channel now (from the list, Enter, a typed number).
     fn play(&mut self, number: &str) {
         self.select(number);
+        if let Some(cur) = self.playback.channel().map(|c| c.guide_number.clone())
+            && cur != number
+        {
+            self.previous = Some(cur);
+        }
         if let Some(c) = self.list.get(number).cloned() {
             self.playback.tune(&self.ctx, &c, Instant::now());
         }
@@ -234,21 +275,26 @@ impl App {
         };
         self.select(&c.guide_number);
         if self.playback.is_active() {
+            if let Some(cur) = self.playback.channel().map(|c| c.guide_number.clone()) {
+                // Only the channel the user settles on counts as "previous".
+                if self.previous.is_none() || !self.stepping {
+                    self.previous = Some(cur);
+                }
+            }
+            self.stepping = true;
             self.playback.tune_soon(&c, Instant::now());
         }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let typing_search = ctx.memory(|m| m.focused()) == Some(self.search_id);
-        let other_text_focus = ctx
-            .memory(|m| m.focused())
-            .is_some_and(|f| f != self.search_id);
-        if other_text_focus {
-            return;
+        let focused = ctx.memory(|m| m.focused());
+        let typing_search = focused == Some(self.search_id);
+        if focused.is_some_and(|f| f != self.search_id) {
+            return; // another text field (settings) has the keyboard
         }
         let now = Instant::now();
         let mut digits = Vec::new();
-        let (up, down, pgup, pgdn, enter, esc, backspace, find) = ctx.input(|i| {
+        let k = ctx.input(|i| {
             if !typing_search {
                 for e in &i.events {
                     if let egui::Event::Text(t) = e {
@@ -256,34 +302,49 @@ impl App {
                     }
                 }
             }
-            (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::PageUp),
-                i.key_pressed(Key::PageDown),
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::Escape),
-                i.key_pressed(Key::Backspace),
-                i.modifiers.command && i.key_pressed(Key::F),
-            )
+            let p = |key| i.key_pressed(key);
+            // Letter keys only when not typing in the search box.
+            let letter = |key| !typing_search && !i.modifiers.command && i.key_pressed(key);
+            Keys {
+                up: p(Key::ArrowUp),
+                down: p(Key::ArrowDown),
+                page_up: p(Key::PageUp),
+                page_down: p(Key::PageDown),
+                enter: p(Key::Enter),
+                esc: p(Key::Escape),
+                backspace: !typing_search && p(Key::Backspace),
+                find: i.modifiers.command && p(Key::F),
+                mute: letter(Key::M),
+                louder: letter(Key::Plus) || letter(Key::Equals),
+                quieter: letter(Key::Minus),
+                track: letter(Key::A),
+                fullscreen: letter(Key::F),
+                stop: letter(Key::S),
+            }
         });
-        if find {
+        if k.find {
             ctx.memory_mut(|m| m.request_focus(self.search_id));
         }
         for c in digits {
             self.entry.push(c, now);
         }
-        if esc {
+        if k.esc {
             if self.entry.is_active(now) {
                 self.entry.clear();
             } else if typing_search {
                 ctx.memory_mut(|m| m.surrender_focus(self.search_id));
+            } else if self.fullscreen {
+                self.set_fullscreen(ctx, false);
             }
         }
-        if backspace && !typing_search && self.entry.is_active(now) {
-            self.entry.backspace();
+        if k.backspace {
+            if self.entry.is_active(now) {
+                self.entry.backspace();
+            } else {
+                self.previous_channel();
+            }
         }
-        if enter {
+        if k.enter {
             if self.entry.is_active(now) {
                 let typed = self.entry.take();
                 match self
@@ -298,7 +359,7 @@ impl App {
                 self.play(&n);
             }
         }
-        let delta = match (up, down, pgup, pgdn) {
+        let delta = match (k.up, k.down, k.page_up, k.page_down) {
             (true, ..) => -1,
             (_, true, ..) => 1,
             (_, _, true, _) => -10,
@@ -308,6 +369,194 @@ impl App {
         if delta != 0 {
             self.step(delta);
         }
+        if k.mute {
+            self.settings.muted = !self.settings.muted;
+        }
+        if k.louder || k.quieter {
+            let d = if k.louder { 0.05 } else { -0.05 };
+            self.settings.volume = (self.settings.volume + d).clamp(0.0, 1.0);
+            self.settings.muted = false;
+        }
+        if k.track {
+            self.cycle_track();
+        }
+        if k.fullscreen {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        }
+        if k.stop {
+            self.playback.stop(now);
+        }
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Back to the channel watched before this one (Backspace, like a remote's "last").
+    fn previous_channel(&mut self) {
+        if let Some(p) = self.previous.clone() {
+            self.play(&p);
+        }
+    }
+
+    fn cycle_track(&mut self) {
+        let (tracks, cur) = self.playback.tracks();
+        if tracks.len() < 2 {
+            return;
+        }
+        let next = cur.map_or(0, |c| (c + 1) % tracks.len());
+        self.pick_track(next);
+    }
+
+    fn pick_track(&mut self, i: usize) {
+        if let Some(lang) = self.playback.set_track(i) {
+            // Remembered: the next channel starts in this language when it has it.
+            self.settings.language = Some(lang.clone());
+            self.playback.opts.language = Some(lang);
+        }
+        let (tracks, _) = self.playback.tracks();
+        if let Some(t) = tracks.get(i) {
+            self.toast(format!("Audio: {}", crate::playback::track_label(t, i)));
+        }
+    }
+
+    /// The control bar under the picture.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.button("Stop").on_hover_text("Stop (S)").clicked() {
+                self.playback.stop(now);
+            }
+            if ui
+                .button("Ch −")
+                .on_hover_text("Previous in the list (↑)")
+                .clicked()
+            {
+                self.step(-1);
+            }
+            if ui
+                .button("Ch +")
+                .on_hover_text("Next in the list (↓)")
+                .clicked()
+            {
+                self.step(1);
+            }
+            let back = self.previous.clone();
+            if ui
+                .add_enabled(back.is_some(), egui::Button::new("Back"))
+                .on_hover_text(match &back {
+                    Some(b) => format!("Back to {b} (Backspace)"),
+                    None => "Back to the previous channel (Backspace)".into(),
+                })
+                .clicked()
+            {
+                self.previous_channel();
+            }
+            ui.separator();
+            let mute_label = if self.settings.muted {
+                "Unmute"
+            } else {
+                "Mute"
+            };
+            if ui.button(mute_label).on_hover_text("M").clicked() {
+                self.settings.muted = !self.settings.muted;
+            }
+            let mut vol = self.settings.volume * 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut vol, 0.0..=100.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                )
+                .on_hover_text(format!("Volume {vol:.0} % (+/−)"))
+                .changed()
+            {
+                self.settings.volume = vol / 100.0;
+                self.settings.muted = false;
+            }
+            ui.separator();
+            let (tracks, cur) = self.playback.tracks();
+            let labels: Vec<String> = tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::playback::track_label(t, i))
+                .collect();
+            let mut pick = None;
+            ui.add_enabled_ui(labels.len() > 1, |ui| {
+                egui::ComboBox::from_id_salt("audio-track")
+                    .selected_text(
+                        cur.and_then(|c| labels.get(c).cloned())
+                            .unwrap_or_else(|| "Audio".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, l) in labels.iter().enumerate() {
+                            if ui.selectable_label(cur == Some(i), l).clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Audio track (A)");
+            });
+            if let Some(i) = pick {
+                self.pick_track(i);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fs = if self.fullscreen {
+                    "Exit full screen"
+                } else {
+                    "Full screen"
+                };
+                if ui
+                    .button(fs)
+                    .on_hover_text("F, or double-click the picture")
+                    .clicked()
+                {
+                    let on = !self.fullscreen;
+                    self.set_fullscreen(&ctx, on);
+                }
+                if ui.button("Settings").clicked() {
+                    self.settings_open = true;
+                }
+            });
+        });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.checkbox(&mut self.settings.hw_decoding, "Hardware video decoding")
+                    .on_hover_text("Use the graphics card's decoder when it has one. Applies from the next channel change.");
+                let hw = if self.settings.hw_decoding {
+                    video::HwMode::Auto
+                } else {
+                    video::HwMode::Off
+                };
+                self.playback.opts.hw = hw;
+                ui.add_space(8.0);
+                ui.label("Audio delay (Bluetooth, AirPlay speakers)");
+                let r = ui.add(
+                    egui::Slider::new(&mut self.settings.audio_delay_ms, AUDIO_DELAY_RANGE)
+                        .suffix(" ms"),
+                );
+                if r.changed() {
+                    self.playback.set_audio_delay(self.settings.audio_delay_ms);
+                }
+                ui.label(
+                    RichText::new("If lips move before you hear the words, increase it.")
+                        .small()
+                        .weak(),
+                );
+            });
+        self.settings_open = open;
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -703,13 +952,46 @@ impl eframe::App for App {
             self.settings.volume
         };
         self.playback.audio.set_volume(vol);
-        self.playback.update(&ctx, Instant::now());
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::left("channels")
-            .resizable(true)
-            .default_size(300.0)
-            .show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.video_area(ui));
+        let now = Instant::now();
+        self.playback.update(&ctx, now);
+        if !self.playback.has_pending() {
+            self.stepping = false;
+        }
+        self.playback.set_audio_delay(self.settings.audio_delay_ms);
+        // Full screen: only the picture, until the mouse moves.
+        if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            self.last_pointer_move = now;
+        }
+        let panels = !self.fullscreen
+            || now.saturating_duration_since(self.last_pointer_move) < PANELS_LINGER;
+        if self.fullscreen && panels {
+            ctx.request_repaint_after(PANELS_LINGER);
+        }
+        if panels {
+            egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+            if self.playback.is_active() {
+                egui::Panel::bottom("controls").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.controls(ui);
+                    ui.add_space(4.0);
+                });
+            }
+            egui::Panel::left("channels")
+                .resizable(true)
+                .default_size(300.0)
+                .show(ui, |ui| self.sidebar(ui));
+        }
+        let video = egui::CentralPanel::no_frame()
+            .show(ui, |ui| {
+                self.video_area(ui);
+                ui.interact(ui.max_rect(), ui.scope_id().with("video"), Sense::click())
+            })
+            .inner;
+        if video.double_clicked() && self.playback.is_active() {
+            let on = !self.fullscreen;
+            self.set_fullscreen(&ctx, on);
+        }
+        self.settings_window(&ctx);
         self.about(&ctx);
         self.draw_toast(&ctx);
         self.maybe_screenshot(&ctx);

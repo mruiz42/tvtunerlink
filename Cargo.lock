@@ -3882,6 +3882,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "env_logger",
+ "fake-tuner",
  "log",
  "rodio",
  "serde",

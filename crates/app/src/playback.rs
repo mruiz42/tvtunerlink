@@ -67,6 +67,8 @@ pub struct PlaybackOpts {
     pub deinterlace: bool,
     pub language: Option<String>,
     pub forced_track: Option<usize>,
+    /// Open the sound device (false in tests: no audio hardware needed).
+    pub sound: bool,
 }
 
 pub struct Playback {
@@ -111,6 +113,11 @@ impl Playback {
             .or(self.session.as_ref().map(|s| &s.channel))
     }
 
+    /// A debounced ch± tune is waiting.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn is_active(&self) -> bool {
         self.session.is_some() || self.pending.is_some()
     }
@@ -143,7 +150,9 @@ impl Playback {
         }
         self.out.reset();
         self.presenter = Presenter::new();
-        self.audio.ensure_started();
+        if self.opts.sound {
+            self.audio.ensure_started();
+        }
         self.banner_until = Some(now + BANNER);
         self.state.on(Input::Tune, now);
         log::info!("tuning {} {}", c.guide_number, c.guide_name);
@@ -167,6 +176,30 @@ impl Playback {
             track: None,
             audio_codec: None,
         });
+    }
+
+    /// Switch the audio track of the playing channel (index into [`Self::tracks`]).
+    /// Returns the track's language, to remember as the preference.
+    pub fn set_track(&mut self, i: usize) -> Option<String> {
+        let s = self.session.as_mut()?;
+        let p = s.player.as_ref()?;
+        let t = s.tracks.get(i)?;
+        p.set_track(i);
+        s.track = Some(i);
+        t.language.clone()
+    }
+
+    /// The audio tracks and the one playing.
+    pub fn tracks(&self) -> (&[Track], Option<usize>) {
+        match &self.session {
+            Some(s) => (&s.tracks, s.track),
+            None => (&[], None),
+        }
+    }
+
+    /// Audio delay setting, ms (positive: the picture waits for the sound).
+    pub fn set_audio_delay(&self, ms: i32) {
+        self.out.clock.set_offset_ms(ms);
     }
 
     /// Poll everything; call once per frame. Returns events worth noting by the app
@@ -280,7 +313,7 @@ impl Playback {
             "deinterlaced": self.shown.as_ref().map(|f| f.deinterlaced),
             "codec": s.and_then(|s| s.codec).map(|c| c.name()),
             "hw": s.and_then(|s| s.hw),
-            "track": track.map(track_label_of),
+            "track": s.and_then(|s| s.track).zip(track).map(|(i, t)| track_label(t, i)),
             "tracks": s.map(|s| s.tracks.len()),
             "no_sound": self.presenter.no_sound(),
             "clock": format!("{:?}", self.presenter.mode()),
@@ -382,8 +415,42 @@ pub fn problem_text(p: &crate::state::Problem, label: &str) -> String {
 }
 
 /// A track's label: "English", "Spanish (described video)", "Track 3".
-pub fn track_label_of(t: &Track) -> String {
-    t.language.clone().unwrap_or_else(|| "?".into())
+/// A track's label: "English", "Spanish (described video)", "Track 3" (1-based).
+pub fn track_label(t: &Track, index: usize) -> String {
+    let name = match t.language.as_deref() {
+        Some(code) => language_name(code),
+        None => format!("Track {}", index + 1),
+    };
+    if t.visual_impaired {
+        format!("{name} (described video)")
+    } else if t.hearing_impaired {
+        format!("{name} (hearing impaired)")
+    } else {
+        name
+    }
+}
+
+/// English name of an ISO 639-2 code; unknown codes are shown upper-case.
+fn language_name(code: &str) -> String {
+    let n = match code.to_ascii_lowercase().as_str() {
+        "eng" => "English",
+        "spa" => "Spanish",
+        "fra" | "fre" => "French",
+        "deu" | "ger" => "German",
+        "ita" => "Italian",
+        "por" => "Portuguese",
+        "kor" => "Korean",
+        "zho" | "chi" => "Chinese",
+        "jpn" => "Japanese",
+        "vie" => "Vietnamese",
+        "rus" => "Russian",
+        "tgl" => "Tagalog",
+        "hin" => "Hindi",
+        "ara" => "Arabic",
+        "qaa" => "Original language",
+        _ => return code.to_ascii_uppercase(),
+    };
+    n.to_string()
 }
 
 /// The largest rect of `aspect` (w/h) centred in `area`.
@@ -418,6 +485,104 @@ fn draw_box(ui: &egui::Ui, at: egui::Pos2, text: &str, size: f32, small: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use fake_tuner::{EventKind, FakeTuner};
+
+    fn quiet() -> PlaybackOpts {
+        PlaybackOpts {
+            hw: HwMode::Off,
+            deinterlace: true,
+            language: None,
+            forced_track: None,
+            sound: false,
+        }
+    }
+
+    fn drive(p: &mut Playback, ctx: &egui::Context, d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            p.update(ctx, Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn holding_channel_up_tunes_once() {
+        let h = FakeTuner::builder().start().unwrap();
+        let dev = device::Device::new(device::Host::parse(&h.api_host()).unwrap());
+        let lineup = dev.lineup().unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Playback::new(quiet(), Instant::now());
+        // Five presses inside the debounce window: the banner moves, nothing tunes yet.
+        for c in &lineup[..5] {
+            p.tune_soon(c, Instant::now());
+            p.update(&ctx, Instant::now());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(p.channel().unwrap().guide_number, "5.1");
+        drive(&mut p, &ctx, Duration::from_millis(800));
+        let opens: Vec<String> = h
+            .events()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::StreamOpen { channel, .. } => Some(channel),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opens, ["5.1"]);
+        p.stop(Instant::now());
+    }
+
+    #[test]
+    fn the_old_stream_closes_before_the_next_opens() {
+        let h = FakeTuner::builder().start().unwrap();
+        let dev = device::Device::new(device::Host::parse(&h.api_host()).unwrap());
+        let lineup = dev.lineup().unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Playback::new(quiet(), Instant::now());
+        for c in &lineup[..3] {
+            p.tune(&ctx, c, Instant::now());
+            drive(&mut p, &ctx, Duration::from_millis(300));
+        }
+        p.stop(Instant::now());
+        std::thread::sleep(Duration::from_millis(200));
+        // Each open must come after the previous stream's close.
+        let mut open_streams = 0i32;
+        for e in h.events() {
+            match e.kind {
+                EventKind::StreamOpen { .. } => {
+                    assert_eq!(open_streams, 0, "a stream opened while another was open");
+                    open_streams += 1;
+                }
+                EventKind::StreamClose { .. } => open_streams -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(open_streams, 0);
+        assert_eq!(h.active_streams(), 0);
+    }
+
+    fn t(lang: Option<&str>, vi: bool) -> Track {
+        Track {
+            stream: 0,
+            language: lang.map(str::to_string),
+            visual_impaired: vi,
+            hearing_impaired: false,
+            codec: "AC-3".into(),
+            channels: 2,
+        }
+    }
+
+    #[test]
+    fn track_labels() {
+        assert_eq!(track_label(&t(Some("eng"), false), 0), "English");
+        assert_eq!(
+            track_label(&t(Some("spa"), true), 3),
+            "Spanish (described video)"
+        );
+        assert_eq!(track_label(&t(None, false), 2), "Track 3");
+        assert_eq!(track_label(&t(Some("nav"), false), 0), "NAV");
+    }
 
     #[test]
     fn letterbox_and_pillarbox() {

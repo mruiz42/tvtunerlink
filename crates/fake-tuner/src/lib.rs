@@ -646,30 +646,37 @@ fn refuse(
     respond(sock, status, reason, &headers, b"")
 }
 
-/// Frees the tuner and logs the close exactly once, whoever notices first.
+/// Free the tuner and log the close, once: whoever notices first (the watcher seeing
+/// the client's FIN, or the server ending the stream itself).
+fn release(st: &State, conn: u64, tuner: usize, done: &AtomicBool) {
+    if done.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut inner = st.lock();
+    let mine = inner.tuners[tuner].as_ref().is_some_and(|u| u.conn == conn);
+    if mine {
+        inner.tuners[tuner] = None;
+    }
+    inner.events.push(Event {
+        at: Instant::now(),
+        kind: EventKind::StreamClose { conn },
+    });
+}
+
 struct Release<'a> {
     st: &'a State,
     conn: u64,
     tuner: usize,
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for Release<'_> {
     fn drop(&mut self) {
-        let mut inner = self.st.lock();
-        let mine = inner.tuners[self.tuner]
-            .as_ref()
-            .is_some_and(|u| u.conn == self.conn);
-        if mine {
-            inner.tuners[self.tuner] = None;
-        }
-        inner.events.push(Event {
-            at: Instant::now(),
-            kind: EventKind::StreamClose { conn: self.conn },
-        });
+        release(self.st, self.conn, self.tuner, &self.done);
     }
 }
 
-fn serve_stream(mut sock: TcpStream, st: &State) -> io::Result<()> {
+fn serve_stream(mut sock: TcpStream, st: &Arc<State>) -> io::Result<()> {
     let r = read_request(&mut sock)?;
     log_request(st, &r);
     st.tick_scan();
@@ -734,13 +741,21 @@ fn serve_stream(mut sock: TcpStream, st: &State) -> io::Result<()> {
             Some((805, "All Tuners In Use")),
         );
     };
-    let _release = Release { st, conn, tuner };
+    let released = Arc::new(AtomicBool::new(false));
+    let _release = Release {
+        st,
+        conn,
+        tuner,
+        done: released.clone(),
+    };
 
     // Notice the client closing (or a scan cutting us) right away: a read returns 0.
+    // The watcher frees the tuner and logs the close itself, at the moment of the FIN.
     let closed = Arc::new(AtomicBool::new(false));
     {
         let mut watch = sock.try_clone()?;
         let closed = closed.clone();
+        let (st2, released) = (st.clone(), released.clone());
         thread::Builder::new()
             .name("fake-watch".into())
             .spawn(move || {
@@ -752,6 +767,7 @@ fn serve_stream(mut sock: TcpStream, st: &State) -> io::Result<()> {
                     }
                 }
                 closed.store(true, Ordering::SeqCst);
+                release(&st2, conn, tuner, &released);
             })?;
     }
     let gone = || closed.load(Ordering::SeqCst) || st.stop.load(Ordering::SeqCst);

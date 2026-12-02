@@ -75,10 +75,19 @@ run_play() {
     done
 }
 
+run_controls() {
+    echo "== controls"
+    start_fake
+    shot controls 5 --channel 1.1 --audio-track 2
+    check controls --expect-state playing --expect "track=English (described video)" \
+        --expect tracks=3 --min frames_presented=150
+}
+
 case "$mode" in
     list) run_list ;;
     play) run_play ;;
-    all) run_list; run_play ;;
+    controls) run_controls ;;
+    all) run_list; run_play; run_controls ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 echo "e2e $mode: OK"
