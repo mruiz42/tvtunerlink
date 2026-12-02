@@ -113,12 +113,29 @@ run_errors() {
     check lost --expect-any "state=stream_lost|retrying"
 }
 
+# The app never starts a scan by itself, and nothing but the user's click in the scan
+# window does; the start/confirm path is unit-tested against the fake. Here a scan is
+# started on the FAKE tuner from outside (as another app would), and the app must show
+# it, then reload the changed lineup when it ends.
+run_scan() {
+    echo "== scan"
+    start_fake --scan-secs 4
+    curl -s -X POST "http://127.0.0.1:$api/lineup.post?scan=start&source=Antenna" >/dev/null
+    shot scan-running 2
+    check scan-running --expect scan=running --min scan_progress=1
+    start_fake --scan-secs 3
+    curl -s -X POST "http://127.0.0.1:$api/lineup.post?scan=start&source=Antenna" >/dev/null
+    shot scan-done 6
+    check scan-done --expect scan=done --contains lineup=11.1 --lacks lineup=6.1
+}
+
 case "$mode" in
     list) run_list ;;
     play) run_play ;;
     controls) run_controls ;;
     errors) run_errors ;;
-    all) run_list; run_play; run_controls; run_errors ;;
+    scan) run_scan ;;
+    all) run_list; run_play; run_controls; run_errors; run_scan ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 echo "e2e $mode: OK"

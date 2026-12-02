@@ -9,6 +9,7 @@ mod jobs;
 mod logfile;
 mod playback;
 mod render;
+mod scan;
 mod settings;
 mod state;
 

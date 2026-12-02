@@ -177,6 +177,8 @@ pub struct Builder {
     scan_duration: Duration,
     fail_favorites: bool,
     upgrade_available: bool,
+    fail_scan: bool,
+    scan_possible: bool,
 }
 
 impl Default for Builder {
@@ -192,6 +194,8 @@ impl Default for Builder {
             scan_duration: Duration::from_secs(10),
             fail_favorites: false,
             upgrade_available: false,
+            fail_scan: false,
+            scan_possible: true,
         }
     }
 }
@@ -229,6 +233,16 @@ impl Builder {
     }
     pub fn fail_favorites(mut self, on: bool) -> Self {
         self.fail_favorites = on;
+        self
+    }
+    /// Answer 503 to `scan=start` (as a device that refuses, e.g. while recording).
+    pub fn fail_scan(mut self, on: bool) -> Self {
+        self.fail_scan = on;
+        self
+    }
+    /// Report `ScanPossible: 0`, and refuse `scan=start`.
+    pub fn scan_possible(mut self, on: bool) -> Self {
+        self.scan_possible = on;
         self
     }
     pub fn upgrade_available(mut self, on: bool) -> Self {
@@ -553,7 +567,7 @@ fn serve_api(mut sock: TcpStream, st: &State) -> io::Result<()> {
                     json!({"ScanInProgress": 1, "Progress": p, "Found": p * 9 / 100})
                 }
                 None => json!({
-                    "ScanInProgress": 0, "ScanPossible": 1,
+                    "ScanInProgress": 0, "ScanPossible": u8::from(st.cfg.scan_possible),
                     "Source": "Antenna", "SourceList": ["Antenna", "Cable"],
                 }),
             };
@@ -612,6 +626,14 @@ fn lineup_post(sock: &mut TcpStream, st: &State, r: &Request) -> io::Result<()> 
     }
     match r.param("scan").as_deref() {
         Some("start") => {
+            // Like the device's web page: `source` is one of SourceList, sent raw.
+            let source_ok = matches!(r.param("source").as_deref(), Some("Antenna" | "Cable"));
+            if !source_ok || !st.cfg.scan_possible {
+                return respond(sock, 400, "Bad Request", &[], b"");
+            }
+            if st.cfg.fail_scan {
+                return respond(sock, 503, "Service Unavailable", &[], b"");
+            }
             st.start_scan();
             respond(sock, 200, "OK", &[], b"")
         }

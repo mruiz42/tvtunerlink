@@ -24,6 +24,8 @@ SERVE OPTIONS:
     --scan-secs <S>          Length of a simulated scan [default: 10]
     --fail-favorites         Answer 500 to favorite changes
     --upgrade-available      Report a firmware upgrade in discover.json
+    --fail-scan              Answer 503 to a scan start
+    --scan-impossible        Report ScanPossible 0 and refuse scans
 
 CHECK-SHOT (tvtunerlink --screenshot X.ppm writes X.json next to it):
     --expect <KEY=VALUE>     The JSON field equals VALUE (strings unquoted)
@@ -32,6 +34,8 @@ CHECK-SHOT (tvtunerlink --screenshot X.ppm writes X.json next to it):
     --min-luma-std <N>       Luma standard deviation inside `video_rect` (from the
                              .ppm next to the JSON) is at least N (not black/uniform)
     --expect-any <KEY=A|B>   The JSON field equals one of the values
+    --contains <KEY=VALUE>   The JSON array field contains VALUE
+    --lacks <KEY=VALUE>      The JSON array field doesn't contain VALUE
     --expect-state <S>       Same as --expect state=S
     --expect-channels <N>    Same as --expect channels=N
 ";
@@ -67,6 +71,8 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--scan-secs" => b.scan_duration(secs(&val()?)?),
             "--fail-favorites" => b.fail_favorites(true),
             "--upgrade-available" => b.upgrade_available(true),
+            "--fail-scan" => b.fail_scan(true),
+            "--scan-impossible" => b.scan_possible(false),
             other => return Err(format!("unknown option {other} (see --help)")),
         };
     }
@@ -179,6 +185,19 @@ fn check_shot(args: &[String]) -> Result<(), String> {
                 let got = field(&v, k);
                 if !wants.split('|').any(|w| got.as_deref() == Some(w)) {
                     failures.push(format!("{k}: expected one of {wants}, got {got:?}"));
+                }
+            }
+            "--contains" | "--lacks" => {
+                let (k, want) = kv(val)?;
+                let has = v
+                    .get(k)
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|arr| arr.iter().any(|e| e.as_str() == Some(want)));
+                if has != (a == "--contains") {
+                    failures.push(format!(
+                        "{k}: expected {} {want}",
+                        if has { "no" } else { "a" }
+                    ));
                 }
             }
             "--min" | "--max" => {

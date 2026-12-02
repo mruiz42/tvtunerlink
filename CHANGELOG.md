@@ -12,6 +12,8 @@ First release: watch live TV.
 - Audio-track picker (languages, described video), volume, mute, full screen, channel
   up/down, typed channel numbers and the previous-channel key.
 - Clear tuning, no-signal, tuners-busy (with automatic retry) and stream-lost states.
+- Channel scan: source pick, a confirmation (the scan replaces the lineup), progress and
+  channels found, stop, and the list reloaded when it ends.
 - macOS, Linux and Windows builds (Windows not hardware-tested); AUR packages
   `tvtunerlink-bin` and `tvtunerlink-git`.
 

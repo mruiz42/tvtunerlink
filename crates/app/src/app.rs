@@ -15,6 +15,7 @@ use crate::channels::{ChannelList, NumberEntry};
 use crate::connect::Connect;
 use crate::jobs::Job;
 use crate::playback::{Playback, PlaybackOpts};
+use crate::scan::{self, ScanWindow};
 use crate::settings::{STORAGE_KEY, Settings};
 
 /// Keys pressed this frame.
@@ -94,6 +95,7 @@ pub struct App {
     stepping: bool,
     last_pointer_move: Instant,
     settings_open: bool,
+    scan: ScanWindow,
     screenshot: Option<Screenshot>,
 }
 
@@ -154,6 +156,7 @@ impl App {
             stepping: false,
             last_pointer_move: Instant::now(),
             settings_open: false,
+            scan: ScanWindow::default(),
         })
     }
 
@@ -165,6 +168,9 @@ impl App {
         );
         self.settings.host = Some(device.host().netloc().to_string());
         self.playback.set_device(Some(device.clone()));
+        self.scan.set_device(Some(device.clone()));
+        // A scan already running on the tuner (its web page, another app): show it.
+        self.scan.check_running(ctx);
         self.tuner = Some(Tuner { device, info });
         self.connect = None;
         self.reload_lineup(ctx);
@@ -179,6 +185,7 @@ impl App {
 
     fn change_tuner(&mut self, ctx: &egui::Context) {
         self.playback.stop(Instant::now());
+        self.scan.set_device(None);
         self.tuner = None;
         self.list.set_lineup(Vec::new());
         self.connect = Some(Connect::new(ctx, self.settings.host.clone(), false));
@@ -577,6 +584,19 @@ impl App {
                 if ui.button("Change tuner").clicked() {
                     self.change_tuner(&ctx);
                 }
+                let scan_label = match &self.scan.flow.stage {
+                    scan::Stage::Running { progress, .. } => format!("Scanning {progress} %"),
+                    _ => "Scan channels".to_string(),
+                };
+                if ui
+                    .button(scan_label)
+                    .on_hover_text(
+                        "Find the channels the tuner can receive (replaces the lineup; asks first)",
+                    )
+                    .clicked()
+                {
+                    self.scan.open(&ctx);
+                }
             });
         });
     }
@@ -858,7 +878,18 @@ impl App {
         m.insert("state".into(), state.into());
         m.insert("channels".into(), self.list.visible_len().into());
         m.insert("channels_total".into(), self.list.len_all().into());
+        m.insert(
+            "lineup".into(),
+            self.list
+                .visible()
+                .map(|c| c.guide_number.clone())
+                .collect::<Vec<_>>()
+                .into(),
+        );
         m.insert("selected".into(), self.selected.clone().into());
+        if let serde_json::Value::Object(scan) = self.scan.shot_fields() {
+            m.extend(scan);
+        }
         v
     }
 
@@ -996,6 +1027,15 @@ impl eframe::App for App {
             self.set_fullscreen(&ctx, on);
         }
         self.settings_window(&ctx);
+        let mut scan_actions = self.scan.update(&ctx, now);
+        scan_actions.extend(self.scan.ui(&ctx, now));
+        for a in scan_actions {
+            match a {
+                // The scan cuts every stream; stop ours cleanly first.
+                scan::Action::StopPlayback => self.playback.stop(now),
+                scan::Action::ReloadLineup => self.reload_lineup(&ctx),
+            }
+        }
         self.about(&ctx);
         self.draw_toast(&ctx);
         self.maybe_screenshot(&ctx);

@@ -219,3 +219,82 @@ fn a_stall_times_out() {
         t.elapsed()
     );
 }
+
+#[test]
+fn a_scan_runs_reports_progress_and_replaces_the_lineup() {
+    let h = FakeTuner::builder()
+        .scan_duration(Duration::from_millis(600))
+        .start()
+        .unwrap();
+    let (dev, _) = Device::connect(&h.api_host()).unwrap();
+    assert!(
+        dev.lineup()
+            .unwrap()
+            .iter()
+            .any(|c| c.guide_number == "6.1")
+    );
+    // A stream running when the scan starts is cut.
+    let mut s = TunerStream::open(&url(&h, "1.1"), &quick(), &CancelToken::new()).unwrap();
+    dev.scan_start("Antenna").unwrap();
+    // The exact request the tuner's own page sends.
+    assert!(
+        h.events().iter().any(|e| matches!(&e.kind,
+        EventKind::Request { method, path, query }
+            if method == "POST" && path == "/lineup.post" && query == "scan=start&source=Antenna"))
+    );
+    let mut buf = vec![0u8; 65536];
+    let cut = (0..50).any(|_| matches!(s.read(&mut buf), Ok(0) | Err(_)));
+    assert!(cut, "the scan should cut running streams");
+    let ls = dev.lineup_status().unwrap();
+    assert!(ls.scanning());
+    assert!(ls.progress.is_some() && ls.source.is_none());
+    std::thread::sleep(Duration::from_millis(700));
+    let ls = dev.lineup_status().unwrap();
+    assert!(!ls.scanning());
+    let lineup = dev.lineup().unwrap();
+    assert!(lineup.iter().any(|c| c.guide_number == "11.1"));
+    assert!(!lineup.iter().any(|c| c.guide_number == "6.1"));
+}
+
+#[test]
+fn a_scan_can_be_stopped_and_bad_requests_are_refused() {
+    let h = FakeTuner::builder()
+        .scan_duration(Duration::from_secs(30))
+        .start()
+        .unwrap();
+    let (dev, _) = Device::connect(&h.api_host()).unwrap();
+    // Checked before anything is sent.
+    for bad in ["", "Antenna&scan=abort", "Ante nna", "../x"] {
+        assert!(
+            matches!(dev.scan_start(bad), Err(Error::InvalidSource(_))),
+            "{bad:?}"
+        );
+    }
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::Request { method, .. } if method == "POST"))
+    );
+    dev.scan_start("Cable").unwrap();
+    assert!(dev.lineup_status().unwrap().scanning());
+    dev.scan_abort().unwrap();
+    assert!(h.events().iter().any(|e| matches!(&e.kind,
+        EventKind::Request { query, .. } if query == "scan=abort")));
+    assert!(!dev.lineup_status().unwrap().scanning());
+    // Aborted: the lineup is unchanged.
+    assert_eq!(dev.lineup().unwrap().len(), 9);
+
+    let refusing = FakeTuner::builder().fail_scan(true).start().unwrap();
+    let (dev, _) = Device::connect(&refusing.api_host()).unwrap();
+    assert!(matches!(
+        dev.scan_start("Antenna"),
+        Err(Error::Status { status: 503, .. })
+    ));
+    let impossible = FakeTuner::builder().scan_possible(false).start().unwrap();
+    let (dev, _) = Device::connect(&impossible.api_host()).unwrap();
+    assert!(!device_scan_possible(&dev));
+}
+
+fn device_scan_possible(dev: &Device) -> bool {
+    tvtunerlink_core::truthy(&dev.lineup_status().unwrap().scan_possible)
+}

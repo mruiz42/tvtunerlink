@@ -20,11 +20,15 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - **Audio tracks**: switch language or described video (key `A`).
 - Clear messages for *tuning*, *no signal*, *both tuners in use* (with what each tuner is
   showing, retried automatically) and *stream lost* (retried).
+- **Channel scan** (top bar → *Scan channels*): pick Antenna or Cable, confirm, and watch
+  progress and channels found; stop it if needed; the list reloads at the end. A scan
+  replaces the tuner's lineup and stops everything playing on the tuner, so the app asks
+  first.
 - Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
   taken that a recording elsewhere might need.
 
 Coming next: the program guide (0.2), recording (0.3), live pause/rewind (0.4); then tuner
-status, channel scan and captions.
+status and captions.
 
 ## Keys
 | Key | Action |

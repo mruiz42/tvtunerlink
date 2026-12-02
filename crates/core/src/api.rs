@@ -1,8 +1,10 @@
 //! The tuner's JSON API: short blocking requests with timeouts. Callers run them off the
 //! GUI thread.
 //!
-//! Only reads plus the favorite flag are here. Channel scans are deliberately not (they
-//! replace the lineup and are out of 0.1.0's scope).
+//! Reads, the favorite flag, and the channel scan. A scan **replaces the tuner's lineup**
+//! and cuts every stream on the device, so `scan_start` / `scan_abort` are called only
+//! from the GUI's scan window, after the user confirmed. Nothing else (no flag, no
+//! environment variable, no automatic path) starts one.
 
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub enum Error {
     Status { what: String, status: u16 },
     #[error("\"{0}\" isn't a valid channel number")]
     InvalidGuideNumber(String),
+    #[error("\"{0}\" isn't a signal source this tuner offers")]
+    InvalidSource(String),
 }
 
 /// A tuner reached over HTTP.
@@ -126,6 +130,52 @@ impl Device {
 
     pub fn lineup_status(&self) -> Result<LineupStatus, Error> {
         self.get("/lineup_status.json")
+    }
+
+    fn post(&self, path_and_query: &str, what: &str) -> Result<(), Error> {
+        let url = format!("{}{path_and_query}", self.host.base());
+        // The exact request, so a first real scan can be checked against the device.
+        log::info!("POST {path_and_query}");
+        let resp = self
+            .agent
+            .post(&url)
+            .send_empty()
+            .map_err(|e| self.unreachable(e))?;
+        match resp.status().as_u16() {
+            200 => Ok(()),
+            status => Err(Error::Status {
+                what: what.into(),
+                status,
+            }),
+        }
+    }
+
+    /// Start a channel scan on `source` (one of `LineupStatus::source_list`, e.g.
+    /// `Antenna`). **Replaces the lineup and stops every stream on the tuner.** Only for
+    /// the user's confirmed action in the scan window.
+    ///
+    /// Sends `POST /lineup.post?scan=start&source=<source>`, as the tuner's own web page
+    /// does (the name raw; it only allows letters, digits and a few separators, so
+    /// anything else is rejected here rather than sent).
+    pub fn scan_start(&self, source: &str) -> Result<(), Error> {
+        let ok = !source.is_empty()
+            && source.len() <= 32
+            && source
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !ok {
+            return Err(Error::InvalidSource(source.to_string()));
+        }
+        self.post(
+            &format!("/lineup.post?scan=start&source={source}"),
+            "the scan request",
+        )
+    }
+
+    /// Stop a running scan (`POST /lineup.post?scan=abort`, as the tuner's web page does).
+    /// The lineup may be left incomplete.
+    pub fn scan_abort(&self) -> Result<(), Error> {
+        self.post("/lineup.post?scan=abort", "the request to stop the scan")
     }
 
     /// Star or un-star a channel on the tuner (`POST /lineup.post?favorite=+7.1` / `-7.1`).
