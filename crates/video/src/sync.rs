@@ -39,6 +39,9 @@ pub const AUDIO_CAP: Duration = Duration::from_secs(1);
 /// and 0.1 % drift control would take minutes. Down to target + band, not the target,
 /// to leave room for the bursts.
 const STARTUP_TRIM: Duration = Duration::from_secs(2);
+/// Most audio skipped to line a restart up with the bridge clock; beyond this the audio
+/// is genuinely late, and is played rather than held off.
+pub const RESUME_SKIP_MAX: Duration = Duration::from_millis(500);
 /// Time constant of the averaged level drift control uses.
 const LEVEL_AVERAGE: Duration = Duration::from_secs(8);
 /// One sample frame is dropped or repeated per this many while correcting drift.
@@ -181,10 +184,35 @@ impl AudioRing {
     /// Fill `out` (interleaved stereo) with the next samples, silence while filling.
     /// Returns the PTS of the first sample written, or `None` if silence was written.
     pub fn pull(&mut self, out: &mut [f32]) -> Option<i64> {
+        self.pull_from(out, None)
+    }
+
+    /// Like [`AudioRing::pull`]; when playback (re)starts, samples before `resume_pts`
+    /// are skipped first (at most [`RESUME_SKIP_MAX`]), so the sound picks up where the
+    /// picture's bridge clock already is, instead of stepping the clock back.
+    pub fn pull_from(&mut self, out: &mut [f32], resume_pts: Option<i64>) -> Option<i64> {
         if self.frames == 0 {
             self.filling = true;
         }
-        if self.filling && self.rate > 0 && self.frames >= self.frames_for(AUDIO_TARGET) {
+        if self.filling
+            && let Some(floor) = resume_pts
+        {
+            self.update_next_pts();
+            if let Some(next) = self.next_pts {
+                let ahead_us = floor - next;
+                if ahead_us > 0 && ahead_us <= RESUME_SKIP_MAX.as_micros() as i64 {
+                    let n = (ahead_us as u64 * u64::from(self.rate) / 1_000_000).min(self.frames);
+                    self.skip(n);
+                }
+            }
+        }
+        // Resuming behind a bridge, start sooner: the picture is already running.
+        let start = if resume_pts.is_some() {
+            AUDIO_TARGET - AUDIO_BAND
+        } else {
+            AUDIO_TARGET
+        };
+        if self.filling && self.rate > 0 && self.frames >= self.frames_for(start) {
             self.filling = false;
             self.since_fix = 0;
             self.played = 0;
@@ -268,6 +296,11 @@ impl AudioClock {
     }
 
     /// How long a publish stays valid for interpolation (about two device callbacks).
+    /// Device latency plus the user's offset, µs: what `now` subtracts from the PTS.
+    pub fn delay_us(&self) -> i64 {
+        self.latency_us.load(Ordering::Relaxed) + self.offset_us.load(Ordering::Relaxed)
+    }
+
     pub fn set_period(&self, d: Duration) {
         self.period_us
             .store(d.as_micros() as i64, Ordering::Relaxed);
@@ -289,7 +322,6 @@ impl AudioClock {
 }
 
 /// The ring and the clock, shared by the player and the output device.
-#[derive(Default)]
 pub struct AudioOut {
     ring: Mutex<AudioRing>,
     pub clock: AudioClock,
@@ -297,6 +329,21 @@ pub struct AudioOut {
     rate: AtomicU32,
     /// Bumped on every flush, so stale state can be told apart.
     epoch: AtomicU64,
+    /// PTS the sound should resume from after a refill (`i64::MIN`: none), set by the
+    /// presenter while it bridges.
+    resume_pts: AtomicI64,
+}
+
+impl Default for AudioOut {
+    fn default() -> Self {
+        Self {
+            ring: Mutex::default(),
+            clock: AudioClock::default(),
+            rate: AtomicU32::new(0),
+            epoch: AtomicU64::new(0),
+            resume_pts: AtomicI64::new(i64::MIN),
+        }
+    }
 }
 
 impl AudioOut {
@@ -333,7 +380,11 @@ impl AudioOut {
 
     /// Device side: fill `out` and publish the clock. Silence while filling.
     pub fn pull(&self, out: &mut [f32], now: Instant) {
-        let pts = self.ring().pull(out);
+        let resume = match self.resume_pts.load(Ordering::Relaxed) {
+            i64::MIN => None,
+            p => Some(p),
+        };
+        let pts = self.ring().pull_from(out, resume);
         self.clock.publish(pts, now);
     }
 
@@ -347,6 +398,12 @@ impl AudioOut {
 
     pub fn level(&self) -> Duration {
         self.ring().level()
+    }
+
+    /// While the picture bridges a refill: resume the sound at this PTS (`None` clears).
+    pub fn set_resume_pts(&self, pts: Option<i64>) {
+        self.resume_pts
+            .store(pts.unwrap_or(i64::MIN), Ordering::Relaxed);
     }
 
     pub fn epoch(&self) -> u64 {
@@ -486,6 +543,8 @@ pub struct Presenter {
     audio_seen: bool,
     shown_any: bool,
     last_clock: Option<(i64, Instant)>,
+    /// The current bridge started at a timestamp jump (no audio to line up with).
+    bridge_from_jump: bool,
     pub resets: u64,
 }
 
@@ -505,6 +564,7 @@ impl Presenter {
             audio_seen: false,
             shown_any: false,
             last_clock: None,
+            bridge_from_jump: false,
             resets: 0,
         }
     }
@@ -559,6 +619,18 @@ impl Presenter {
             }
             None => None,
         };
+        if self.mode != ClockMode::Bridge {
+            self.bridge_from_jump = false;
+        }
+        // While bridging a refill (track switch), the sound should come back exactly at
+        // the bridge's time. Not after a jump: that bridge starts at the newest picture,
+        // near the live edge, where audio could never get ahead of it.
+        audio.set_resume_pts(match (self.mode, clock) {
+            (ClockMode::Bridge, Some(c)) if !self.bridge_from_jump => {
+                Some(c + audio.clock.delay_us())
+            }
+            _ => None,
+        });
         let Some(mut clock) = clock else {
             self.mode = ClockMode::Still;
             if !self.shown_any {
@@ -582,7 +654,9 @@ impl Presenter {
                     // Old-timeline audio is useless now; bridge on real time from the new
                     // picture until the ring has refilled with new audio.
                     audio.flush();
+                    audio.set_resume_pts(None);
                     self.mode = ClockMode::Bridge;
+                    self.bridge_from_jump = true;
                 }
                 _ => {
                     self.wall = Some(WallClock::new(head, now));
@@ -672,6 +746,27 @@ mod tests {
         }
         later.push(&pcm(3_000_000, 250, 0.1));
         assert!(later.level() > high, "{:?}", later.level());
+    }
+
+    #[test]
+    fn a_restart_resumes_at_the_bridge_time() {
+        let mut r = AudioRing::new();
+        r.push(&pcm(1_000_000, 400, 0.1));
+        let mut out = vec![0.0; 960];
+        // The bridge is 100 ms ahead of the new track's first sample: skip to it.
+        assert_eq!(r.pull_from(&mut out, Some(1_100_000)), Some(1_100_000));
+        // Once playing, the hint doesn't matter.
+        assert_eq!(r.pull_from(&mut out, Some(9_000_000)), Some(1_110_000));
+        // Too far ahead (the audio is really late): played as it is, not held off.
+        let mut late = AudioRing::new();
+        late.push(&pcm(1_000_000, 400, 0.1));
+        assert_eq!(late.pull_from(&mut out, Some(2_000_000)), Some(1_000_000));
+        // Resuming starts at target − band; less than that after the skip: keep filling.
+        let mut thin = AudioRing::new();
+        thin.push(&pcm(1_000_000, 180, 0.1));
+        assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), None);
+        thin.push(&pcm(1_180_000, 30, 0.1));
+        assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), Some(1_100_000));
     }
 
     #[test]

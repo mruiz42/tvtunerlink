@@ -217,6 +217,19 @@ fn the_33_bit_wrap_passes_without_a_reset_or_a_stall() {
     r.run_for(Duration::from_secs(12));
     let gap = r.worst_gap_after(Duration::from_secs(2));
     let span = r.shown.last().unwrap().pts - r.shown.first().unwrap().pts;
+    if let Some(w) = r
+        .shown
+        .windows(2)
+        .filter(|w| w[0].at >= r.started + Duration::from_secs(2))
+        .max_by_key(|w| w[1].at - w[0].at)
+    {
+        eprintln!(
+            "worst gap at {:.2} s of the clip ({:?} wall), clock {:?}",
+            (w[0].pts - r.shown[0].pts) as f64 / 1e6,
+            w[0].at - r.started,
+            w[1].mode
+        );
+    }
     eprintln!(
         "shown {} frames over {:.1} s of PTS, worst gap {gap:?}, resets {}",
         r.shown.len(),
