@@ -85,6 +85,13 @@ impl Iterator for Stream {
         if self.done.load(Ordering::Relaxed) {
             return None;
         }
+        // The stream's sample rate changed: end at once rather than play the new audio at
+        // this rate (pitch-shifted) and move the clock until the audio thread notices.
+        // A rate of 0 (between channels) isn't a change.
+        let rate = self.out.rate();
+        if rate != 0 && rate != self.rate {
+            return None;
+        }
         if self.pos >= self.chunk.len() {
             let frames = (self.rate as usize / 100).max(1);
             self.chunk.resize(frames * 2, 0.0);
@@ -208,6 +215,37 @@ mod tests {
         // The pull published the clock.
         assert!(out.clock.now(Instant::now()).is_some());
         s.done.store(true, Ordering::Relaxed);
+        assert_eq!(s.next(), None);
+    }
+
+    #[test]
+    fn the_source_ends_itself_when_the_rate_changes() {
+        let out = Arc::new(AudioOut::new());
+        let pcm = |rate: u32| video::Pcm {
+            rate,
+            channels: 2,
+            samples: vec![0.5; 2 * rate as usize / 2],
+            pts_us: Some(0),
+        };
+        out.push(&pcm(48_000));
+        let shared = Arc::new(Shared {
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            stop: AtomicBool::new(false),
+        });
+        let mut s = Stream {
+            out: out.clone(),
+            shared,
+            done: Arc::default(),
+            rate: 48_000,
+            chunk: Vec::new(),
+            pos: 0,
+        };
+        assert!(s.next().is_some());
+        // Between channels (rate 0) it keeps going (silence).
+        out.reset();
+        assert!(s.next().is_some());
+        // A 44.1 kHz stream: this 48 kHz source ends.
+        out.push(&pcm(44_100));
         assert_eq!(s.next(), None);
     }
 }

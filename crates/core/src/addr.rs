@@ -33,6 +33,8 @@ pub struct Host {
 
 /// Split `host:port`, `[v6]:port` or `host` into the host and the port text, if any.
 pub fn split_host_port(netloc: &str) -> (&str, Option<&str>) {
+    // Note: text after `]` that isn't `:port` is dropped here; inputs are checked with
+    // [`bracket_tail_ok`] first.
     if let Some(rest) = netloc.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
@@ -43,6 +45,17 @@ pub fn split_host_port(netloc: &str) -> (&str, Option<&str>) {
     match netloc.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => (h, Some(p)),
         _ => (netloc, None),
+    }
+}
+
+/// For a bracketed IPv6 netloc, only `:port` (or nothing) may follow the `]`.
+fn bracket_tail_ok(netloc: &str) -> bool {
+    match netloc
+        .strip_prefix('[')
+        .and_then(|r| r.find(']').map(|e| &r[e + 1..]))
+    {
+        Some(tail) => tail.is_empty() || tail.starts_with(':'),
+        None => true,
     }
 }
 
@@ -91,6 +104,9 @@ impl Host {
                 }),
                 Err(_) => Err(AddrError::BadHost(netloc.to_string())),
             };
+        }
+        if !bracket_tail_ok(netloc) {
+            return Err(AddrError::BadHost(netloc.to_string()));
         }
         let (host, port) = split_host_port(netloc);
         if let Some(inner) = host.strip_prefix('[') {
@@ -169,6 +185,9 @@ pub fn parse_http_url(url: &str) -> Result<HttpTarget, AddrError> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    if !bracket_tail_ok(netloc) {
+        return Err(AddrError::BadUrl(url.to_string()));
+    }
     let (host, port) = split_host_port(netloc);
     if host.is_empty() {
         return Err(AddrError::BadUrl(url.to_string()));
@@ -253,6 +272,22 @@ mod tests {
         assert!(matches!(Host::parse("[zz::1]"), Err(AddrError::BadHost(_))));
         assert!(matches!(Host::parse("a..b"), Err(AddrError::BadHost(_))));
         assert!(matches!(Host::parse("1:2:3"), Err(AddrError::BadHost(_))));
+        // Junk after the IPv6 bracket (B4): only `:port` may follow `]`.
+        for bad in [
+            "[2001:db8::1]8080",
+            "[2001:db8::1]x",
+            "http://[2001:db8::1]junk:80/",
+        ] {
+            assert!(
+                matches!(
+                    Host::parse(bad),
+                    Err(AddrError::BadHost(_)) | Err(AddrError::BadPort(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert!(Host::parse("[2001:db8::1]:8080").is_ok());
+        assert!(parse_http_url("http://[2001:db8::1]8080/auto/v1").is_err());
     }
 
     #[test]
