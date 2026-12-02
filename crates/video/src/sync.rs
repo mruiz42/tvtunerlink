@@ -71,6 +71,9 @@ pub struct AudioRing {
     next_pts: Option<i64>,
     /// Sample frames played since playback (re)started.
     played: u64,
+    /// The resume skip was done for this refill (it happens once: the bridge clock moves
+    /// on in real time, and skipping on every pull could keep the ring from ever filling).
+    resume_done: bool,
     /// Buffered sample frames, averaged over [`LEVEL_AVERAGE`].
     avg_frames: f64,
     /// Sample frames dropped / repeated by drift control (for stats and tests).
@@ -94,6 +97,7 @@ impl AudioRing {
             since_fix: 0,
             next_pts: None,
             played: 0,
+            resume_done: false,
             avg_frames: 0.0,
             dropped: 0,
             repeated: 0,
@@ -123,6 +127,7 @@ impl AudioRing {
 
     /// Drop everything and start filling again.
     pub fn clear(&mut self) {
+        self.resume_done = false;
         self.chunks.clear();
         self.frames = 0;
         self.filling = true;
@@ -195,10 +200,12 @@ impl AudioRing {
             self.filling = true;
         }
         if self.filling
+            && !self.resume_done
             && let Some(floor) = resume_pts
         {
             self.update_next_pts();
             if let Some(next) = self.next_pts {
+                self.resume_done = true;
                 let ahead_us = floor - next;
                 if ahead_us > 0 && ahead_us <= RESUME_SKIP_MAX.as_micros() as i64 {
                     let n = (ahead_us as u64 * u64::from(self.rate) / 1_000_000).min(self.frames);
@@ -216,6 +223,7 @@ impl AudioRing {
             self.filling = false;
             self.since_fix = 0;
             self.played = 0;
+            self.resume_done = false;
             self.avg_frames = self.frames as f64;
         }
         if self.filling {
@@ -295,12 +303,12 @@ impl AudioClock {
             .store(i64::from(ms) * 1000, Ordering::Relaxed);
     }
 
-    /// How long a publish stays valid for interpolation (about two device callbacks).
     /// Device latency plus the user's offset, µs: what `now` subtracts from the PTS.
     pub fn delay_us(&self) -> i64 {
         self.latency_us.load(Ordering::Relaxed) + self.offset_us.load(Ordering::Relaxed)
     }
 
+    /// How long a publish stays valid for interpolation (about two device callbacks).
     pub fn set_period(&self, d: Duration) {
         self.period_us
             .store(d.as_micros() as i64, Ordering::Relaxed);
@@ -365,6 +373,7 @@ impl AudioOut {
     /// Drop buffered audio (track switch, discontinuity, stop). The clock stops until
     /// the ring has filled again.
     pub fn flush(&self) {
+        self.resume_pts.store(i64::MIN, Ordering::Relaxed);
         self.ring().clear();
         self.clock.publish(None, Instant::now());
         self.epoch.fetch_add(1, Ordering::Relaxed);
@@ -372,6 +381,7 @@ impl AudioOut {
 
     /// Forget everything, including the sample rate (a new channel).
     pub fn reset(&self) {
+        self.resume_pts.store(i64::MIN, Ordering::Relaxed);
         *self.ring() = AudioRing::new();
         self.rate.store(0, Ordering::Relaxed);
         self.clock.publish(None, Instant::now());
@@ -767,6 +777,45 @@ mod tests {
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), None);
         thin.push(&pcm(1_180_000, 30, 0.1));
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), Some(1_100_000));
+    }
+
+    /// B1: the new track's audio is 150–450 ms behind the bridge clock, which keeps
+    /// moving in real time while audio keeps arriving. Sound must come back.
+    #[test]
+    fn a_track_behind_the_bridge_still_comes_back() {
+        for behind_ms in [150i64, 300, 450] {
+            let mut r = AudioRing::new();
+            let mut out = vec![0.0; 960]; // 10 ms per pull
+            let mut audio_pts = 0i64;
+            let mut bridge = behind_ms * 1000;
+            let mut resumed = None;
+            for step in 0..100 {
+                // 10 ms of new audio arrives per 10 ms, like a live stream.
+                r.push(&pcm(audio_pts, 10, 0.1));
+                audio_pts += 10_000;
+                if r.pull_from(&mut out, Some(bridge)).is_some() {
+                    resumed = Some(step);
+                    break;
+                }
+                bridge += 10_000;
+            }
+            let step = resumed.unwrap_or_else(|| panic!("{behind_ms} ms behind: never resumed"));
+            assert!(
+                step <= 25,
+                "{behind_ms} ms behind: resumed after {step} pulls"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_and_flush_forget_the_resume_point() {
+        let out = AudioOut::new();
+        out.set_resume_pts(Some(5_000_000));
+        out.flush();
+        assert_eq!(out.resume_pts.load(Ordering::Relaxed), i64::MIN);
+        out.set_resume_pts(Some(5_000_000));
+        out.reset();
+        assert_eq!(out.resume_pts.load(Ordering::Relaxed), i64::MIN);
     }
 
     #[test]
