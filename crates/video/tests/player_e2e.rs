@@ -374,3 +374,51 @@ fn switching_the_audio_track_keeps_video_going() {
     );
     assert!(gap < Duration::from_millis(100), "video paused for {gap:?}");
 }
+
+/// M1: a hidden window stops draining frames. Sound and the stream must go on, and the
+/// picture must resume at the current time when frames are taken again.
+#[test]
+fn a_window_that_stops_drawing_keeps_sound_and_stream_going() {
+    let Some(dir) = clips_dir() else { return };
+    let h = fake(&dir);
+    let mut r = start(&h, "1.1", PlayerOpts::default());
+    r.run_for(Duration::from_secs(2));
+    assert!(r.audio.playing());
+    // "Minimized": nobody touches the frames or the presenter for 30 s (longer than the
+    // ~20 s of pictures the packet queue holds, where a blocking design stalls); the
+    // simulated sound card keeps pulling. Every 100 ms: is sound playing, clock moving?
+    // (The fake loops its 20 s clip, so the clock may jump; it must keep changing.)
+    let hidden = Duration::from_secs(30);
+    let end = Instant::now() + hidden;
+    let (mut polls, mut alive) = (0u32, 0u32);
+    let mut last = r.audio.clock.now(Instant::now());
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = r.audio.clock.now(Instant::now());
+        polls += 1;
+        if r.audio.playing() && now.is_some() && now != last {
+            alive += 1;
+        }
+        last = now;
+    }
+    eprintln!(
+        "sound alive in {alive}/{polls} polls while hidden; {} frames discarded",
+        r.player.frames_discarded()
+    );
+    assert!(alive * 100 >= polls * 95, "sound stalled: {alive}/{polls}");
+    assert!(r.player.frames_discarded() > 100);
+    assert_eq!(h.active_streams(), 1, "the stream was dropped");
+    // "Restored": the picture catches up with the sound within a second.
+    let shown_before = r.shown.len();
+    r.run_for(Duration::from_secs(1));
+    let fresh = r.shown[shown_before..]
+        .iter()
+        .filter(|s| s.at > Instant::now() - Duration::from_millis(500))
+        .count();
+    let last = r.shown.last().expect("frames after restore");
+    let lag = r.audio.clock.now(last.at).unwrap() - last.pts;
+    eprintln!("after restore: {fresh} frames in the last 0.5 s, picture {lag} µs behind the sound");
+    assert!(fresh > 20, "{fresh}");
+    assert!(lag.abs() < 100_000, "{lag}");
+    assert!(r.stopped().is_none(), "{:?}", r.stopped());
+}

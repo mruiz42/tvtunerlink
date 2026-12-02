@@ -7,14 +7,15 @@
 //! - **demux**: libavformat over that queue; decodes audio right here (AC-3 runs at about
 //!   1000× real time) into [`AudioOut`], and passes video packets on (bounded, ~10 s).
 //! - **video**: decode, deinterlace, NV12; frames go to a small bounded channel that the
-//!   GUI drains into its [`crate::sync::Presenter`].
+//!   GUI drains into its [`crate::sync::Presenter`]. When the GUI doesn't drain it (a
+//!   hidden window), frames are dropped, never waited on: sound and the stream go on.
 //!
 //! Stopping sets a flag every thread checks; the caller closes the source first (the
 //! socket shutdown frees the tuner at once), so the joins are quick and happen in the
 //! background.
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
 };
@@ -131,6 +132,8 @@ impl Read for QueueReader {
 
 /// A running playback. Dropping it stops it (threads are joined in the background).
 pub struct Player {
+    /// Frames dropped because nobody was taking them (hidden window).
+    discarded: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     track_req: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
@@ -185,10 +188,13 @@ impl Player {
         }));
 
         let c = cancel.clone();
+        let discarded = Arc::new(AtomicU64::new(0));
+        let d = discarded.clone();
         threads.push(spawn("tv-video", move || {
-            video_loop(setup_rx, pkt_rx, frame_tx, ev_tx, c, opts)
+            video_loop(setup_rx, pkt_rx, frame_tx, ev_tx, c, opts, d)
         }));
         Self {
+            discarded,
             cancel,
             track_req,
             threads,
@@ -206,6 +212,12 @@ impl Player {
     /// Ask the threads to stop (non-blocking). Close the source first to free the tuner.
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Decoded frames dropped because the consumer wasn't draining them (e.g. the window
+    /// was hidden). Playback itself never waits for the consumer.
+    pub fn frames_discarded(&self) -> u64 {
+        self.discarded.load(Ordering::Relaxed)
     }
 
     /// True once every thread has finished.
@@ -434,6 +446,7 @@ fn video_loop(
     ev: Sender<PlayerEvent>,
     cancel: Arc<AtomicBool>,
     opts: PlayerOpts,
+    discarded: Arc<AtomicU64>,
 ) {
     let Ok((codec, params)) = setup.recv() else {
         return;
@@ -479,8 +492,16 @@ fn video_loop(
                 first = false;
                 let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
             }
-            if !send_blocking(&frames, f, &cancel) {
-                return;
+            // Never wait for the GUI: a hidden or minimized window stops draining frames,
+            // and blocking here would back up the packet queue, stop the demuxer (and with
+            // it the sound) and leave the tuner's data unread. Drop the frame instead;
+            // when the window is back, the presenter picks up the current picture.
+            match frames.try_send(f) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    discarded.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => return,
             }
         }
     }
