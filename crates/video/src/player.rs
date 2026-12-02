@@ -480,6 +480,7 @@ fn video_loop(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+        let hw_before = v.hw_backend();
         let out = match v.push(&pkt) {
             Ok(o) => o,
             Err(e) => {
@@ -487,6 +488,10 @@ fn video_loop(
                 return;
             }
         };
+        if v.hw_backend() != hw_before {
+            // Hardware decoding was given up: say so (the UI and logs show the path).
+            let _ = ev.send(PlayerEvent::Decoder { hw: v.hw_backend() });
+        }
         for f in out {
             if first {
                 first = false;

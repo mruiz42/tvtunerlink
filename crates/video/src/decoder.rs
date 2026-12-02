@@ -117,9 +117,14 @@ unsafe fn find_hw_pix_fmt(
     }
 }
 
-/// A hardware decoder that produced no picture after this many failed packets is replaced
-/// by a software one (a driver that claims MPEG-2 but can't decode it, for example).
-const HW_GIVE_UP_ERRORS: u32 = 10;
+/// A hardware decoder is replaced by a software one after this many failed packets in a
+/// row with no picture in between: before its first picture (a driver that claims MPEG-2
+/// but can't decode it)…
+pub const HW_GIVE_UP_AT_START: u32 = 10;
+/// …or later (a driver that fails mid-stream, e.g. on an SD↔HD switch). About 2 s of
+/// pictures: a weak signal on a working decoder still yields pictures in between, so it
+/// never gets here.
+pub const HW_GIVE_UP_LATER: u32 = 60;
 
 /// The FFmpeg decoder plus its hardware setup. Outputs software frames (hardware frames
 /// are downloaded, keeping pts, interlace flags and colour info).
@@ -263,6 +268,12 @@ pub struct VideoPipeline {
     frames_out: u64,
     errors_since_frame: u32,
     errors_total: u64,
+    /// Hardware decoding was given up for software during this stream.
+    fell_back: bool,
+    /// Test hook: fail this many packets as if the hardware decoder rejected them.
+    inject_failures: u32,
+    /// Test hook: treat the (software) decoder as hardware, so the fallback runs anywhere.
+    pretend_hw: bool,
 }
 
 // SAFETY: as `Decoder`; the scaler and filter graph are only touched by the owning thread.
@@ -307,6 +318,9 @@ impl VideoPipeline {
             frames_out: 0,
             errors_since_frame: 0,
             errors_total: 0,
+            fell_back: false,
+            inject_failures: 0,
+            pretend_hw: false,
         })
     }
 
@@ -324,6 +338,20 @@ impl VideoPipeline {
         self.errors_total
     }
 
+    /// True once hardware decoding was given up for software on this stream.
+    pub fn fell_back_to_software(&self) -> bool {
+        self.fell_back
+    }
+
+    /// Test hook: make the next `packets` packets fail as a broken hardware decoder's
+    /// would, and treat this decoder as hardware, so the software fallback can be tested
+    /// on machines without the hardware. Not for production use.
+    #[doc(hidden)]
+    pub fn inject_hw_failures_for_test(&mut self, packets: u32) {
+        self.inject_failures = packets;
+        self.pretend_hw = true;
+    }
+
     /// Feed one demuxed packet (pts/dts in 90 kHz). Returns the frames now ready, in
     /// presentation order. Decode errors are counted, not returned: a weak signal must
     /// not stop playback. Errors are only for broken setups (filter graph, transfer).
@@ -336,7 +364,13 @@ impl VideoPipeline {
             self.first_key_pts = pkt.pts();
         }
         let mut raw = Vec::new();
-        if let Err(e) = self.dec.send(pkt, &mut raw) {
+        let sent = if self.inject_failures > 0 {
+            self.inject_failures -= 1;
+            Err(Error::HwTransfer(-1))
+        } else {
+            self.dec.send(pkt, &mut raw)
+        };
+        if let Err(e) = sent {
             self.errors_total += 1;
             self.errors_since_frame += 1;
             if self.errors_total == 1 {
@@ -345,17 +379,25 @@ impl VideoPipeline {
                     self.codec.name()
                 );
             }
-            if self.dec.hw_fmt.is_some()
-                && self.frames_out == 0
-                && self.errors_since_frame >= HW_GIVE_UP_ERRORS
-            {
+            let limit = if self.frames_out == 0 {
+                HW_GIVE_UP_AT_START
+            } else {
+                HW_GIVE_UP_LATER
+            };
+            if (self.dec.hw_fmt.is_some() || self.pretend_hw) && self.errors_since_frame >= limit {
                 log::warn!(
-                    "{} hardware decoding ({}) failed; switching to software",
+                    "{} hardware decoding ({}) failed {} packets in a row; switching to software",
                     self.codec.name(),
-                    self.dec.hw_name.unwrap_or("?")
+                    self.dec.hw_name.unwrap_or("test"),
+                    self.errors_since_frame
                 );
                 self.dec = Decoder::open(self.codec, self.params.clone(), &[])?;
+                self.pretend_hw = false;
+                self.inject_failures = 0;
+                self.fell_back = true;
+                // The new decoder starts at the next keyframe (at most a GOP away).
                 self.seen_key = false;
+                self.first_key_pts = None;
                 self.errors_since_frame = 0;
             }
         }

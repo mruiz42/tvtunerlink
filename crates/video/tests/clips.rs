@@ -210,3 +210,84 @@ fn hardware_that_isnt_there_falls_back_to_software() {
         eprintln!("note: {} opened here; fallback not exercised", absent.1);
     }
 }
+
+/// Feed packets of `p` into `v`; returns (packets fed, frames out).
+fn feed(d: &mut Demuxer, v: &mut VideoPipeline, packets: usize) -> (usize, usize) {
+    let (mut n, mut frames) = (0, 0);
+    while n < packets {
+        let Some(pkt) = d.read().unwrap() else { break };
+        if pkt.kind == video::PacketKind::Video {
+            n += 1;
+            frames += v.push(&pkt.packet).unwrap().len();
+        }
+    }
+    (n, frames)
+}
+
+fn mpeg2_pipeline(p: &std::path::Path) -> (Demuxer, VideoPipeline) {
+    let d = Demuxer::open(
+        std::fs::File::open(p).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let (codec, params) = d.video().unwrap();
+    let v = VideoPipeline::new(codec, Some(params), HwMode::Off, true).unwrap();
+    (d, v)
+}
+
+/// M2: hardware that starts failing *after* pictures came out is replaced by software
+/// after HW_GIVE_UP_LATER failed packets in a row, and the picture continues.
+#[test]
+fn hardware_failing_mid_stream_falls_back_and_the_picture_continues() {
+    let Some(p) = clip("mpeg2_480i_ac3_20.ts") else {
+        return;
+    };
+    let (mut d, mut v) = mpeg2_pipeline(&p);
+    let (_, before) = feed(&mut d, &mut v, 90);
+    assert!(before > 100, "{before}");
+    v.inject_hw_failures_for_test(video::decoder::HW_GIVE_UP_LATER);
+    let (_, during) = feed(&mut d, &mut v, video::decoder::HW_GIVE_UP_LATER as usize);
+    assert!(v.fell_back_to_software());
+    assert!(v.hw_backend().is_none());
+    // Software resumes at the next keyframe (GOP 30): pictures within ~1 s of packets.
+    let (_, after) = feed(&mut d, &mut v, 60);
+    eprintln!("frames before {before}, during the failure {during}, after the switch {after}");
+    assert!(after >= 40, "picture didn't continue: {after}");
+}
+
+/// …and before the first picture, after HW_GIVE_UP_AT_START.
+#[test]
+fn hardware_failing_from_the_start_falls_back() {
+    let Some(p) = clip("mpeg2_480i_ac3_20.ts") else {
+        return;
+    };
+    let (mut d, mut v) = mpeg2_pipeline(&p);
+    v.inject_hw_failures_for_test(video::decoder::HW_GIVE_UP_AT_START);
+    feed(&mut d, &mut v, video::decoder::HW_GIVE_UP_AT_START as usize);
+    assert!(v.fell_back_to_software());
+    let (_, frames) = feed(&mut d, &mut v, 90);
+    assert!(frames >= 60, "{frames}");
+}
+
+/// A weak signal (failures with pictures in between) never gives hardware up.
+#[test]
+fn scattered_errors_dont_trigger_the_fallback() {
+    let Some(p) = clip("mpeg2_480i_ac3_20.ts") else {
+        return;
+    };
+    let (mut d, mut v) = mpeg2_pipeline(&p);
+    feed(&mut d, &mut v, 60);
+    // 5 rounds of 99 packets: stays inside the 599-picture clip.
+    for _ in 0..5 {
+        // Just under the limit in a row, then pictures again.
+        v.inject_hw_failures_for_test(video::decoder::HW_GIVE_UP_LATER - 1);
+        feed(
+            &mut d,
+            &mut v,
+            video::decoder::HW_GIVE_UP_LATER as usize - 1,
+        );
+        let (_, f) = feed(&mut d, &mut v, 40);
+        assert!(f > 0);
+    }
+    assert!(!v.fell_back_to_software());
+}
