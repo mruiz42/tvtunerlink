@@ -1,0 +1,69 @@
+# Publish tvtunerlink-bin to the AUR when a release is published (or by hand for a given tag).
+# Needs the repository secret AUR_SSH_KEY: a private key used only for this, whose public
+# half is listed on the AUR account. tvtunerlink-git needs no updates (it versions itself).
+name: aur
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, e.g. v0.3.1
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: aur
+
+jobs:
+  tvtunerlink-bin:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git openssh
+
+      - uses: actions/checkout@v4
+
+      - name: Point the PKGBUILD at the release
+        run: packaging/aur/update-bin.sh "$TAG"
+
+      - name: Build the package (checks the download against the release checksum)
+        run: |
+          useradd -m builder
+          cp -r packaging/aur/tvtunerlink-bin /home/builder/pkg
+          chown -R builder /home/builder/pkg
+          cd /home/builder/pkg
+          sudo -u builder makepkg -f --noconfirm --nodeps  # repackaging only; runtime deps are for users
+          sudo -u builder makepkg --printsrcinfo > .SRCINFO
+
+      - name: Push to the AUR
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          test -n "$AUR_SSH_KEY" || { echo "::error::The AUR_SSH_KEY secret is not set"; exit 1; }
+          ssh_dir="$RUNNER_TEMP/ssh"
+          install -dm700 "$ssh_dir"
+          printf '%s\n' "$AUR_SSH_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          # Host key checked against the fingerprints published on aur.archlinux.org.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+
+          git clone ssh://aur@aur.archlinux.org/tvtunerlink-bin.git aur
+          cp /home/builder/pkg/{PKGBUILD,.SRCINFO,tvtunerlink.desktop} aur/
+          cd aur
+          git config user.name mruiz42
+          git config user.email 42258072+mruiz42@users.noreply.github.com
+          git add PKGBUILD .SRCINFO tvtunerlink.desktop
+          if git diff --cached --quiet; then
+            echo "The AUR already has tvtunerlink-bin ${TAG#v}"
+            exit 0
+          fi
+          git commit -m "tvtunerlink-bin ${TAG#v}"
+          git push origin HEAD:master

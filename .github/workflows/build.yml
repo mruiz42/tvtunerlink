@@ -1,0 +1,168 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Prebuilt LGPL FFmpeg for Windows (see NOTICE.md).
+  WIN_FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip
+  WIN_FFMPEG_SHA256: e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0
+  WIN_FFMPEG_DIR: ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0
+
+jobs:
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      # Fails on known vulnerabilities in Cargo.lock (unmaintained-crate notices only warn).
+      - name: Audit
+        run: cargo audit
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported Ubuntu, so the Linux build runs on older glibc too.
+          - { name: linux, os: ubuntu-22.04 }
+          - { name: macos, os: macos-15 }
+          - { name: windows, os: windows-2022 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The ffmpeg CLI (GPL, with libx264) only generates test clips; it is never linked
+      # or shipped.
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm libva-dev libdrm-dev libasound2-dev pkg-config clang ffmpeg
+
+      - name: Cache FFmpeg
+        if: runner.os != 'Windows'
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-dist
+          key: ffmpeg-${{ matrix.os }}-${{ hashFiles('ci/ffmpeg/build.sh') }}
+
+      - name: Build minimal FFmpeg
+        if: runner.os != 'Windows' && steps.ffcache.outputs.cache-hit != 'true'
+        run: ci/ffmpeg/build.sh ffmpeg-dist
+
+      - name: Fetch FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:WIN_FFMPEG_URL -OutFile ffmpeg.zip
+          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:WIN_FFMPEG_SHA256) { throw "FFmpeg checksum mismatch: $hash" }
+          Expand-Archive ffmpeg.zip -DestinationPath .
+          Move-Item $env:WIN_FFMPEG_DIR ffmpeg-dist
+
+      - name: Point the build at FFmpeg
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              echo "FFMPEG_DIR=$PWD/ffmpeg-dist" >> "$GITHUB_ENV"
+              echo "LD_LIBRARY_PATH=$PWD/ffmpeg-dist/lib" >> "$GITHUB_ENV" ;;
+            macOS)
+              echo "FFMPEG_DIR=$PWD/ffmpeg-dist" >> "$GITHUB_ENV"
+              echo "DYLD_LIBRARY_PATH=$PWD/ffmpeg-dist/lib" >> "$GITHUB_ENV" ;;
+            Windows)
+              echo "FFMPEG_DIR=$(cygpath -w "$PWD/ffmpeg-dist")" >> "$GITHUB_ENV"
+              echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+              cygpath -w "$PWD/ffmpeg-dist/bin" >> "$GITHUB_PATH" ;;
+          esac
+
+      # On Linux the clip-based decode/sync tests are required (they fail, not skip,
+      # without clips), and they run against the minimal FFmpeg that ships, so a
+      # component missing from ci/ffmpeg/build.sh fails here, not at a user's.
+      - name: Test clips (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ci/make-test-clips.sh testdata/clips
+          echo "TVTUNERLINK_REQUIRE_CLIPS=1" >> "$GITHUB_ENV"
+          echo "TVTUNERLINK_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # macOS and Windows: everything except the clip tests, which skip visibly.
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Package
+        if: runner.os != 'Windows'
+        run: ci/package.sh ffmpeg-dist dist
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ci/package.ps1 -FfmpegDir ffmpeg-dist -Out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvtunerlink-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+
+  release:
+    name: draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [audit, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Signed build provenance: `gh attestation verify <file> --repo mruiz42/tvtunerlink`.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" 'index($0, "## " v " ") == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no CHANGELOG entry for $ver" >&2; exit 1; }
+          printf '\n**Windows:** built and unit-tested by CI, but not yet tested on real hardware.\n' >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --title "tvtunerlink $GITHUB_REF_NAME" --notes-file notes.md
