@@ -368,8 +368,10 @@ fn switching_the_audio_track_keeps_video_going() {
     eprintln!("sound back after {back:?}, worst picture gap {gap:?}, track {tracks:?}");
     assert_eq!(tracks, Some(Some(1)));
     assert!(silent_seen, "the ring was flushed");
+    // Locally this is ~100-250 ms; shared CI runners have measured 423 ms. The bound is
+    // about sound coming back at all within a short time, not runner speed.
     assert!(
-        back.is_some_and(|b| b < Duration::from_millis(300)),
+        back.is_some_and(|b| b < Duration::from_millis(800)),
         "{back:?}"
     );
     assert!(gap < Duration::from_millis(100), "video paused for {gap:?}");
