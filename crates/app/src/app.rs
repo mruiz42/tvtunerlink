@@ -14,6 +14,7 @@ use crate::Args;
 use crate::channels::{ChannelList, NumberEntry};
 use crate::connect::Connect;
 use crate::jobs::Job;
+use crate::playback::{Playback, PlaybackOpts};
 use crate::settings::{STORAGE_KEY, Settings};
 
 pub struct Screenshot {
@@ -61,6 +62,8 @@ pub struct App {
     search_id: egui::Id,
     /// `--channel`: play this once the lineup is in.
     autoplay: Option<String>,
+    playback: Playback,
+    ctx: egui::Context,
     screenshot: Option<Screenshot>,
 }
 
@@ -72,6 +75,26 @@ impl App {
         screenshot: Option<Screenshot>,
     ) -> anyhow::Result<Self> {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let rs = cc
+            .wgpu_render_state
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the wgpu renderer is required"))?;
+        crate::render::VideoRenderer::install(rs);
+        let hw = args.hw.unwrap_or(if settings.hw_decoding {
+            video::HwMode::Auto
+        } else {
+            video::HwMode::Off
+        });
+        let deinterlace = std::env::var("TVTUNERLINK_DEINTERLACE").map_or(true, |v| v != "off");
+        let playback = Playback::new(
+            PlaybackOpts {
+                hw,
+                deinterlace,
+                language: settings.language.clone(),
+                forced_track: args.audio_track,
+            },
+            Instant::now(),
+        );
         let host = args.host.clone().or_else(|| settings.host.clone());
         let connect = Connect::new(&cc.egui_ctx, host.clone(), host.is_some());
         let mut list = ChannelList::new(Vec::new());
@@ -93,6 +116,8 @@ impl App {
             search_id: egui::Id::unique("channel-search"),
             autoplay: args.channel,
             screenshot,
+            playback,
+            ctx: cc.egui_ctx.clone(),
         })
     }
 
@@ -116,6 +141,7 @@ impl App {
     }
 
     fn change_tuner(&mut self, ctx: &egui::Context) {
+        self.playback.stop(Instant::now());
         self.tuner = None;
         self.list.set_lineup(Vec::new());
         self.connect = Some(Connect::new(ctx, self.settings.host.clone(), false));
@@ -187,9 +213,29 @@ impl App {
         self.scroll_to_selected = true;
     }
 
-    /// Play a channel (from the list, Enter, a typed number or ch±).
+    /// Play a channel now (from the list, Enter, a typed number).
     fn play(&mut self, number: &str) {
         self.select(number);
+        if let Some(c) = self.list.get(number).cloned() {
+            self.playback.tune(&self.ctx, &c, Instant::now());
+        }
+    }
+
+    /// Channel up/down: while watching it tunes (debounced); otherwise it moves the
+    /// selection only.
+    fn step(&mut self, delta: i32) {
+        let from = self
+            .playback
+            .channel()
+            .map(|c| c.guide_number.clone())
+            .or(self.selected.clone());
+        let Some(c) = self.list.step(from.as_deref(), delta).cloned() else {
+            return;
+        };
+        self.select(&c.guide_number);
+        if self.playback.is_active() {
+            self.playback.tune_soon(&c, Instant::now());
+        }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -259,13 +305,8 @@ impl App {
             (.., true) => 10,
             _ => 0,
         };
-        if delta != 0
-            && let Some(n) = self
-                .list
-                .step(self.selected.as_deref(), delta)
-                .map(|c| c.guide_number.clone())
-        {
-            self.select(&n);
+        if delta != 0 {
+            self.step(delta);
         }
     }
 
@@ -438,6 +479,11 @@ impl App {
     }
 
     fn video_area(&mut self, ui: &mut egui::Ui) {
+        if self.playback.is_active() {
+            self.playback.ui(ui, Instant::now());
+            self.entry_overlay(ui);
+            return;
+        }
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
         let now = Instant::now();
@@ -471,6 +517,27 @@ impl App {
             );
             y += g.size().y + 8.0;
         }
+    }
+
+    /// Digits being typed, big, over the picture.
+    fn entry_overlay(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        if !self.entry.is_active(now) {
+            return;
+        }
+        let text = format!("{}_", self.entry.text(now));
+        let rect = ui.max_rect();
+        let g = ui
+            .painter()
+            .layout_no_wrap(text, egui::FontId::proportional(40.0), Color32::WHITE);
+        let at = rect.right_top() + vec2(-g.size().x - 40.0, 30.0);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(at, g.size()).expand(10.0),
+            6.0,
+            Color32::from_black_alpha(170),
+        );
+        ui.painter().galley(at, g, Color32::WHITE);
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
     fn about(&mut self, ctx: &egui::Context) {
@@ -524,17 +591,25 @@ impl App {
 
     /// State for the screenshot sidecar (`--screenshot X.ppm` also writes `X.json`).
     fn shot_state(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let mut v = if self.playback.is_active() {
+            self.playback.shot_fields(now)
+        } else {
+            serde_json::json!({})
+        };
         let state = if self.connect.is_some() {
             "connect"
+        } else if self.playback.is_active() {
+            self.playback.state_name(now)
         } else {
             "list"
         };
-        serde_json::json!({
-            "state": state,
-            "channels": self.list.visible_len(),
-            "channels_total": self.list.len_all(),
-            "selected": self.selected,
-        })
+        let m = v.as_object_mut().expect("object");
+        m.insert("state".into(), state.into());
+        m.insert("channels".into(), self.list.visible_len().into());
+        m.insert("channels_total".into(), self.list.len_all().into());
+        m.insert("selected".into(), self.selected.clone().into());
+        v
     }
 
     /// `--screenshot`: grab the window once the time is up, then close.
@@ -622,6 +697,13 @@ impl eframe::App for App {
             self.play(&n);
         }
         self.handle_keys(&ctx);
+        let vol = if self.settings.muted {
+            0.0
+        } else {
+            self.settings.volume
+        };
+        self.playback.audio.set_volume(vol);
+        self.playback.update(&ctx, Instant::now());
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::left("channels")
             .resizable(true)
@@ -631,6 +713,12 @@ impl eframe::App for App {
         self.about(&ctx);
         self.draw_toast(&ctx);
         self.maybe_screenshot(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        // Free the tuner before the process goes.
+        self.playback.stop(Instant::now());
+        self.playback.audio.shutdown();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

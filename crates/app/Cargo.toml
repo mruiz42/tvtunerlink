@@ -15,6 +15,7 @@ authors.workspace = true
 device = { package = "tvtunerlink-core", path = "../core" }
 video = { path = "../video" }
 eframe = { version = "=0.37.0", features = ["persistence"] }
+rodio = { version = "=0.22.2", default-features = false, features = ["playback"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 bytemuck = { version = "=1.25.1", features = ["derive"] }

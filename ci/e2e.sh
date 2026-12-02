@@ -39,7 +39,19 @@ shot() {
     shift 2
     rm -f "$out/$name.ppm" "$out/$name.json"
     "$app" --fresh --host "127.0.0.1:$api" --screenshot "$out/$name.ppm" \
-        --screenshot-after "$after" "$@" 2>>"$out/app.log"
+        --screenshot-after "$after" "$@" 2>>"$out/app.log" &
+    local pid=$! waited=0
+    # A window macOS doesn't redraw (asleep, occluded) never takes its screenshot.
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ "$waited" -gt $((${after%.*} + 30)) ]; then
+            kill "$pid"
+            echo "error: $name: no screenshot after ${waited}s (is the display awake?)" >&2
+            return 1
+        fi
+    done
+    wait "$pid"
 }
 
 check() { "$fake" check-shot "$out/$1.json" "${@:2}"; }
@@ -51,9 +63,22 @@ run_list() {
     check list --expect-state list --expect-channels 9 --expect channels_total=9
 }
 
+run_play() {
+    echo "== play"
+    start_fake
+    # 1080i and 480i MPEG-2 are deinterlaced; 720p H.264 passes through.
+    for spec in 1.1:true 2.1:true 3.1:false; do
+        ch="${spec%%:*}" deint="${spec##*:}"
+        shot "play-$ch" 6 --channel "$ch"
+        check "play-$ch" --expect-state playing --expect channel="$ch" \
+            --min frames_presented=200 --expect deinterlaced="$deint" --min-luma-std 12
+    done
+}
+
 case "$mode" in
     list) run_list ;;
-    all) run_list ;;
+    play) run_play ;;
+    all) run_list; run_play ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 echo "e2e $mode: OK"

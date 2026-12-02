@@ -2,11 +2,15 @@
 //! SiliconDust).
 
 mod app;
+mod audio;
 mod channels;
 mod connect;
 mod jobs;
 mod logfile;
+mod playback;
+mod render;
 mod settings;
+mod state;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
