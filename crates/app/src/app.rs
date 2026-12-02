@@ -164,6 +164,7 @@ impl App {
             info.model_number.as_deref().unwrap_or("?")
         );
         self.settings.host = Some(device.host().netloc().to_string());
+        self.playback.set_device(Some(device.clone()));
         self.tuner = Some(Tuner { device, info });
         self.connect = None;
         self.reload_lineup(ctx);
@@ -954,6 +955,9 @@ impl eframe::App for App {
         self.playback.audio.set_volume(vol);
         let now = Instant::now();
         self.playback.update(&ctx, now);
+        if self.playback.take_lineup_reload() {
+            self.reload_lineup(&ctx);
+        }
         if !self.playback.has_pending() {
             self.stepping = false;
         }

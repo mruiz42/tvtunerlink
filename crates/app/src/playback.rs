@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Rect, pos2, vec2};
 use eframe::egui_wgpu;
 
-use device::{CancelToken, Channel, StreamOpts, TuneError, TunerStream};
+use device::{CancelToken, Channel, Device, StreamOpts, TuneError, TunerStatus, TunerStream};
 use video::{
     AudioOut, Codec, Frame, HwMode, Player, PlayerEvent, PlayerOpts, Presenter, StopReason, Track,
 };
 
 use crate::audio::Audio;
+use crate::jobs::Job;
 use crate::render::{FULL_VIEW, VideoCallback};
-use crate::state::{Input, Phase, STILL_TUNING, TuneState};
+use crate::state::{Input, Phase, Problem, STILL_TUNING, TuneState};
 
 /// ch± settles this long before tuning.
 pub const DEBOUNCE: Duration = Duration::from_millis(400);
@@ -75,6 +76,12 @@ pub struct Playback {
     out: Arc<AudioOut>,
     pub audio: Audio,
     session: Option<Session>,
+    /// For the tuner list shown with "all tuners are in use".
+    device: Option<Device>,
+    tuners: Option<Job<Result<Vec<TunerStatus>, device::Error>>>,
+    busy_with: Vec<String>,
+    /// The tuner said the channel is gone: the app should reload the lineup.
+    reload_lineup: bool,
     pending: Option<(Channel, Instant)>,
     state: TuneState,
     presenter: Presenter,
@@ -100,6 +107,10 @@ impl Playback {
             shown: None,
             upload: None,
             banner_until: None,
+            device: None,
+            tuners: None,
+            busy_with: Vec::new(),
+            reload_lineup: false,
             opts,
             video_rect: None,
         }
@@ -122,10 +133,27 @@ impl Playback {
         self.session.is_some() || self.pending.is_some()
     }
 
+    /// The tuner, for status lookups (None: not connected).
+    pub fn set_device(&mut self, d: Option<Device>) {
+        self.device = d;
+    }
+
+    /// True once after the tuner said the channel isn't in its lineup any more.
+    pub fn take_lineup_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload_lineup)
+    }
+
     /// Tune now (list click, Enter, a typed number).
     pub fn tune(&mut self, ctx: &egui::Context, c: &Channel, now: Instant) {
         self.pending = None;
-        self.start(ctx, c.clone(), now);
+        self.start(ctx, c.clone(), now, Input::Tune);
+    }
+
+    /// Try the current channel again (the Retry button, or a due automatic retry).
+    pub fn retry(&mut self, ctx: &egui::Context, now: Instant) {
+        if let Some(c) = self.session.as_ref().map(|s| s.channel.clone()) {
+            self.start(ctx, c, now, Input::Retry);
+        }
     }
 
     /// Tune after the debounce (ch±); a newer call replaces this one.
@@ -143,7 +171,7 @@ impl Playback {
         self.state.on(Input::Stop, now);
     }
 
-    fn start(&mut self, ctx: &egui::Context, c: Channel, now: Instant) {
+    fn start(&mut self, ctx: &egui::Context, c: Channel, now: Instant, how: Input) {
         // Old stream first: shut its socket so the tuner is free for the new request.
         if let Some(mut old) = self.session.take() {
             old.close();
@@ -153,9 +181,18 @@ impl Playback {
         if self.opts.sound {
             self.audio.ensure_started();
         }
-        self.banner_until = Some(now + BANNER);
-        self.state.on(Input::Tune, now);
-        log::info!("tuning {} {}", c.guide_number, c.guide_name);
+        let retry = matches!(how, Input::Retry);
+        if !retry {
+            self.banner_until = Some(now + BANNER);
+        }
+        self.busy_with.clear();
+        self.state.on(how, now);
+        log::info!(
+            "{} {} {}",
+            if retry { "retrying" } else { "tuning" },
+            c.guide_number,
+            c.guide_name
+        );
         let token = CancelToken::new();
         let (tx, rx) = channel();
         let (url, tok, ctx2) = (c.url.clone(), token.clone(), ctx.clone());
@@ -207,11 +244,29 @@ impl Playback {
     pub fn update(&mut self, ctx: &egui::Context, now: Instant) {
         if let Some((c, at)) = self.pending.take() {
             if now >= at {
-                self.start(ctx, c, now);
+                self.start(ctx, c, now, Input::Tune);
             } else {
                 ctx.request_repaint_after(at - now);
                 self.pending = Some((c, at));
             }
+        }
+        if self.state.due(now) {
+            self.retry(ctx, now);
+        }
+        if let Some(j) = &self.tuners
+            && let Some(r) = j.poll()
+        {
+            self.tuners = None;
+            if let Ok(list) = r {
+                self.busy_with = list
+                    .iter()
+                    .filter_map(|t| t.what().map(|w| format!("{}: {w}", t.resource)))
+                    .collect();
+            }
+        }
+        if matches!(self.state.phase(), Phase::Failed { .. }) {
+            // Keep the countdown moving.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         let Some(s) = &mut self.session else {
             return;
@@ -235,6 +290,16 @@ impl Playback {
                     s.opening = None;
                     if e != TuneError::Cancelled {
                         log::warn!("{} refused: {e}", s.channel.guide_number);
+                        match e {
+                            TuneError::AllTunersBusy | TuneError::TunerInUse => {
+                                // Say what the tuners are busy with.
+                                if let Some(d) = self.device.clone() {
+                                    self.tuners = Some(Job::spawn(ctx, move || d.status()));
+                                }
+                            }
+                            TuneError::UnknownChannel => self.reload_lineup = true,
+                            _ => {}
+                        }
                         self.state.on(Input::Refused(e), now);
                     }
                 }
@@ -268,9 +333,7 @@ impl Playback {
                     log::warn!("playback of {} stopped: {r:?}", s.channel.guide_number);
                     match r {
                         StopReason::Failed(m) => self.state.on(Input::Unplayable(m), now),
-                        StopReason::Ended | StopReason::Lost(_) => self
-                            .state
-                            .on(Input::Unplayable("The stream was lost".into()), now),
+                        StopReason::Ended | StopReason::Lost(_) => self.state.on(Input::Lost, now),
                     }
                 }
             }
@@ -382,13 +445,36 @@ impl Playback {
                     Some("Still tuning, waiting for a signal…".into())
                 }
                 Phase::Tuning | Phase::Starting => Some(format!("Tuning {label}…")),
-                Phase::Failed(p) => Some(problem_text(p, &label)),
+                Phase::Failed { problem, .. } => {
+                    let mut m = problem_text(problem, &label);
+                    if !self.busy_with.is_empty() {
+                        m.push('\n');
+                        m.push_str(&self.busy_with.join("\n"));
+                    }
+                    match self.state.retry_in(now) {
+                        Some(secs) => m.push_str(&format!("\nTrying again in {secs} s")),
+                        None if self.state.attempt() > 1
+                            && problem == &Problem::Tune(TuneError::StreamLost) =>
+                        {
+                            m.push_str("\nStill no stream after several tries.")
+                        }
+                        None => {}
+                    }
+                    Some(m)
+                }
                 _ => None,
             }
         };
         if let Some(m) = msg {
             let at = center(&m, 20.0);
-            draw_box(ui, at, &m, 20.0, false);
+            let bottom = draw_box(ui, at, &m, 20.0, false);
+            if matches!(self.state.phase(), Phase::Failed { .. }) && retryable(self.state.phase()) {
+                let r =
+                    Rect::from_center_size(pos2(area.center().x, bottom + 30.0), vec2(110.0, 30.0));
+                if ui.put(r, egui::Button::new("Retry now")).clicked() {
+                    self.retry(&ui.ctx().clone(), now);
+                }
+            }
         }
         if self.presenter.no_sound() && matches!(self.state.phase(), Phase::Playing) {
             draw_box(
@@ -402,19 +488,32 @@ impl Playback {
     }
 }
 
-/// UI text for a problem (step 8 refines it with retries).
-pub fn problem_text(p: &crate::state::Problem, label: &str) -> String {
-    use crate::state::Problem;
+/// Whether a "Retry now" button makes sense (not for copy protection or a channel that
+/// is gone).
+fn retryable(p: &Phase) -> bool {
+    !matches!(
+        p,
+        Phase::Failed {
+            problem: Problem::Tune(TuneError::ContentProtected | TuneError::UnknownChannel),
+            ..
+        }
+    )
+}
+
+/// UI text for a problem.
+pub fn problem_text(p: &Problem, label: &str) -> String {
     match p {
+        Problem::Tune(TuneError::AllTunersBusy) => "Both tuners are in use".into(),
         Problem::Tune(TuneError::NoSignal) => {
             format!("No signal on {label}. Check the antenna, or try another channel.")
         }
+        Problem::Tune(TuneError::StreamLost) => format!("The stream of {label} was lost"),
+        Problem::Tune(TuneError::Unreachable(e)) => format!("Can't reach the tuner ({e})"),
         Problem::Tune(e) => e.to_string(),
         Problem::Player(m) => format!("Can't play {label}: {m}"),
     }
 }
 
-/// A track's label: "English", "Spanish (described video)", "Track 3".
 /// A track's label: "English", "Spanish (described video)", "Track 3" (1-based).
 pub fn track_label(t: &Track, index: usize) -> String {
     let name = match t.language.as_deref() {
@@ -466,7 +565,8 @@ pub fn fit(area: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h))
 }
 
-fn draw_box(ui: &egui::Ui, at: egui::Pos2, text: &str, size: f32, small: bool) {
+/// A text box over the picture; returns its bottom edge.
+fn draw_box(ui: &egui::Ui, at: egui::Pos2, text: &str, size: f32, small: bool) -> f32 {
     let g = ui.painter().layout_no_wrap(
         text.to_string(),
         egui::FontId::proportional(size),
@@ -480,6 +580,7 @@ fn draw_box(ui: &egui::Ui, at: egui::Pos2, text: &str, size: f32, small: bool) {
     ui.painter()
         .rect_filled(r, 6.0, Color32::from_black_alpha(160));
     ui.painter().galley(at, g, Color32::WHITE);
+    r.max.y
 }
 
 #[cfg(test)]

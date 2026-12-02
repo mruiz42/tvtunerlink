@@ -83,11 +83,42 @@ run_controls() {
         --expect tracks=3 --min frames_presented=150
 }
 
+run_errors() {
+    echo "== errors"
+    # The slow no-signal answer: "tuning", then "still tuning" after 3 s.
+    start_fake --no-signal-delay 10
+    shot tuning 1 --channel 8.1
+    check tuning --expect-state tuning
+    shot still-tuning 4.5 --channel 8.1
+    check still-tuning --expect-state still_tuning
+    start_fake --no-signal-delay 2
+    shot no-signal 4 --channel 8.1
+    check no-signal --expect-state no_signal
+    # Both tuners held by other clients: 805 at once.
+    start_fake
+    curl -s -o /dev/null "http://127.0.0.1:$stream/auto/v2.1" &
+    local h1=$!
+    curl -s -o /dev/null "http://127.0.0.1:$stream/auto/v3.1" &
+    local h2=$!
+    sleep 1
+    shot busy 3 --channel 1.1
+    kill "$h1" "$h2" 2>/dev/null || true
+    check busy --expect-state all_tuners_busy
+    # Copy-protected.
+    shot drm 2 --channel 10.1
+    check drm --expect-state content_protected
+    # Sends 1 s, then stalls: lost after the 5 s stall timeout, retried 1 s later.
+    start_fake --stall-after 1
+    shot lost 7 --channel 9.1
+    check lost --expect-any "state=stream_lost|retrying"
+}
+
 case "$mode" in
     list) run_list ;;
     play) run_play ;;
     controls) run_controls ;;
-    all) run_list; run_play; run_controls ;;
+    errors) run_errors ;;
+    all) run_list; run_play; run_controls; run_errors ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 echo "e2e $mode: OK"

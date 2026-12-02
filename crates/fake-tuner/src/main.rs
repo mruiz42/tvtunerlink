@@ -31,6 +31,7 @@ CHECK-SHOT (tvtunerlink --screenshot X.ppm writes X.json next to it):
     --max <KEY=N>            The numeric JSON field is at most N
     --min-luma-std <N>       Luma standard deviation inside `video_rect` (from the
                              .ppm next to the JSON) is at least N (not black/uniform)
+    --expect-any <KEY=A|B>   The JSON field equals one of the values
     --expect-state <S>       Same as --expect state=S
     --expect-channels <N>    Same as --expect channels=N
 ";
@@ -171,6 +172,13 @@ fn check_shot(args: &[String]) -> Result<(), String> {
                 let got = field(&v, k);
                 if got.as_deref() != Some(want) {
                     failures.push(format!("{k}: expected {want}, got {got:?}"));
+                }
+            }
+            "--expect-any" => {
+                let (k, wants) = kv(val)?;
+                let got = field(&v, k);
+                if !wants.split('|').any(|w| got.as_deref() == Some(w)) {
+                    failures.push(format!("{k}: expected one of {wants}, got {got:?}"));
                 }
             }
             "--min" | "--max" => {
