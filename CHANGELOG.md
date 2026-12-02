@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First release: watch live TV.
+
+- Connect to an HDHomeRun tuner by IP address (remembered).
+- Channel list with search, favorites (kept on the tuner) and a favorites filter.
+- Embedded playback of MPEG-2 and H.264 with AC-3 audio (5.1 to stereo), hardware
+  decoding with software fallback, deinterlacing at field rate, and lip sync led by the
+  audio clock with an audio-delay setting.
+- Audio-track picker (languages, described video), volume, mute, full screen, channel
+  up/down, typed channel numbers and the previous-channel key.
+- Clear tuning, no-signal, tuners-busy (with automatic retry) and stream-lost states.
+- macOS, Linux and Windows builds (Windows not hardware-tested); AUR packages
+  `tvtunerlink-bin` and `tvtunerlink-git`.
+
+tvtunerlink is unofficial and not affiliated with SiliconDust.
