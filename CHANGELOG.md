@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 (Unreleased)
+
+Polish for the finished 0.1 watch-and-scan product:
+
+- App window icon (embedded) and packaging icons for macOS `.app` / Linux desktop entries.
+- README: 0.1.x framed as the finished watch+scan release (no “coming next” roadmap).
+- Windows “not yet tested on real hardware” caveat kept until a smoke pass is recorded.
+
 ## 0.1.0 (2026-12-02)
 
 First release: watch live TV.

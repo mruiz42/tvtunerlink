@@ -64,6 +64,34 @@ Darwin)
     cp "$CARGO_TARGET_DIR/release/tvtunerlink" "$app/Contents/MacOS/"
     cp -P "$FF"/lib/lib*.dylib "$app/Contents/Frameworks/"
     cp "${docs[@]}" "$app/Contents/Resources/"
+    # App icon: build AppIcon.icns from assets/tvtunerlink.png when sips+iconutil exist
+    # (macOS CI). Fall back to shipping the PNG and pointing CFBundleIconFile at it.
+    ICON_SRC="$ROOT/assets/tvtunerlink.png"
+    [ -f "$ICON_SRC" ] || fail "missing app icon $ICON_SRC"
+    ICON_PLIST_KEY="tvtunerlink"
+    if command -v sips >/dev/null && command -v iconutil >/dev/null; then
+        iconset_root="$(mktemp -d)"
+        iconset="$iconset_root/AppIcon.iconset"
+        mkdir -p "$iconset"
+        # iconset names: NxN is @1x pixels; NxN@2x is 2N pixels. Source PNG is 256×256.
+        sips -z 16 16     "$ICON_SRC" --out "$iconset/icon_16x16.png" >/dev/null
+        sips -z 32 32     "$ICON_SRC" --out "$iconset/icon_16x16@2x.png" >/dev/null
+        sips -z 32 32     "$ICON_SRC" --out "$iconset/icon_32x32.png" >/dev/null
+        sips -z 64 64     "$ICON_SRC" --out "$iconset/icon_32x32@2x.png" >/dev/null
+        sips -z 128 128   "$ICON_SRC" --out "$iconset/icon_128x128.png" >/dev/null
+        sips -z 256 256   "$ICON_SRC" --out "$iconset/icon_128x128@2x.png" >/dev/null
+        sips -z 256 256   "$ICON_SRC" --out "$iconset/icon_256x256.png" >/dev/null
+        sips -z 512 512   "$ICON_SRC" --out "$iconset/icon_256x256@2x.png" >/dev/null
+        sips -z 512 512   "$ICON_SRC" --out "$iconset/icon_512x512.png" >/dev/null
+        sips -z 1024 1024 "$ICON_SRC" --out "$iconset/icon_512x512@2x.png" >/dev/null
+        iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns" \
+            || fail "iconutil failed to build AppIcon.icns"
+        rm -rf "$iconset_root"
+        ICON_PLIST_KEY="AppIcon"
+    else
+        cp "$ICON_SRC" "$app/Contents/Resources/tvtunerlink.png"
+        echo "package: sips/iconutil unavailable; bundled PNG as CFBundleIconFile" >&2
+    fi
     # Linkage: FFmpeg only through @rpath, each one present in Frameworks/ (the binary's
     # and the libraries' own dependencies on each other).
     for f in "$app/Contents/MacOS/tvtunerlink" "$app"/Contents/Frameworks/lib*.*.*.dylib; do
@@ -85,6 +113,7 @@ Darwin)
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleExecutable</key><string>tvtunerlink</string>
+    <key>CFBundleIconFile</key><string>$ICON_PLIST_KEY</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>

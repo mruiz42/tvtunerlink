@@ -7,7 +7,7 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
 > Inc., used here only to describe compatibility.
 
-## Features (0.1.0)
+## Features (0.1.x)
 - **Connect by IP** (or `host:port`): no network discovery needed, so it works over a
   VPN or across subnets. The address is remembered.
 - **Channel list** from the tuner, with HD and codec tags, search, and favorites (the
@@ -27,8 +27,8 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
   taken that a recording elsewhere might need.
 
-Coming next: the program guide (0.2), recording (0.3), live pause/rewind (0.4); then tuner
-status and captions.
+0.1.x is the finished watch-and-scan release. Larger ideas (program guide, recording, live
+pause/rewind, captions) are not part of this line.
 
 ## Keys
 | Key | Action |

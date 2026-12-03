@@ -5,7 +5,8 @@
 | `tvtunerlink-bin` | The Linux release archive: binary + bundled FFmpeg in `/opt/tvtunerlink`, `/usr/bin/tvtunerlink` symlink | Every release |
 | `tvtunerlink-git` | Built from `main` against Arch's own `ffmpeg` (9.x) | Only when the PKGBUILD itself changes; `pkgver()` follows git |
 
-Both install a desktop entry and conflict with each other (`provides=tvtunerlink`).
+Both install a desktop entry (and `tvtunerlink.png` under `/usr/share/pixmaps/`) and
+conflict with each other (`provides=tvtunerlink`).
 
 ## tvtunerlink-bin: new release
 **Automatic:** publishing a GitHub release runs `.github/workflows/aur.yml`, which points
@@ -20,8 +21,8 @@ lag behind the AUR's `pkgver`.
 2. `cd packaging/aur/tvtunerlink-bin`
 3. `makepkg -f` to test (`makepkg -si` to also install).
 4. `makepkg --printsrcinfo > .SRCINFO`
-5. Copy `PKGBUILD`, `.SRCINFO` and `tvtunerlink.desktop` into a clone of
-   `ssh://aur@aur.archlinux.org/tvtunerlink-bin.git`; commit and push.
+5. Copy `PKGBUILD`, `.SRCINFO`, `tvtunerlink.desktop` and `tvtunerlink.png` into a clone
+   of `ssh://aur@aur.archlinux.org/tvtunerlink-bin.git`; commit and push.
 
 ## tvtunerlink-git
 **Automatic:** the same workflow builds it from source in an Arch container on every
