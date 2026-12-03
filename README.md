@@ -8,11 +8,13 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > Inc., used here only to describe compatibility.
 
 ## Features (0.2)
-- **Pause and rewind** the channel you're watching, up to 30 minutes, in one file.
-  Space pauses. Left and Right jump about 10 seconds and play from there at normal
-  speed. Live returns to the broadcast. If the buffer fills while paused, it stops
-  and says "Buffer full" rather than erasing where you paused. It also stops growing
-  if the disk would drop under 1 GB free.
+- **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
+  series of short files; the oldest is deleted when the window is full, so the cap
+  holds on any filesystem. Space pauses. Left and Right jump about 10 seconds to the
+  preceding keyframe and play from there at normal speed. Live sits about a second
+  and a half behind the broadcast. If the buffer fills while paused, it stops and
+  says "Buffer full" rather than erasing where you paused. It also stops growing if
+  the disk would drop under 1 GB free.
 - **Record** while the app is open: the channel you're watching shares that capture;
   another channel needs a free tuner and will not kick you off the one you just
   started. A slot starts 30 seconds early and ends 2 minutes late. Quitting the app

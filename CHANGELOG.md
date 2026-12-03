@@ -4,10 +4,11 @@
 
 Rewind, recording, and a program guide. The app still has to be open for a recording to run.
 
-- **Rewind buffer**: the last 30 minutes of the channel you're watching, in one file.
-  Space pauses (the buffer keeps filling until it's full, then it stops and says so).
-  Left/Right jump about 10 seconds and play from there at normal speed, instead of
-  racing ahead to the broadcast. Live jumps back to the tail. The buffer is deleted
+- **Rewind buffer**: the last 30 minutes of the channel you're watching, as short
+  files deleted from the front once the window is full. Space pauses (the buffer
+  keeps filling until it's full, then it stops and says so). Left/Right jump about
+  10 seconds to the preceding keyframe and play from there at normal speed. Live
+  playback stays about 1.5 seconds behind the newest bytes. The buffer is deleted
   when you change channel or stop, and it won't grow if the disk would drop under
   1 GB free.
 - **Recording**: record the channel you're watching (one capture), or another channel

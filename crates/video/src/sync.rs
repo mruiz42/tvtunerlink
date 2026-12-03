@@ -42,6 +42,10 @@ pub const AUDIO_BAND: Duration = Duration::from_millis(150);
 const REPRIME: Duration = Duration::from_millis(150);
 /// More than this buffered means we fell behind (a stall): drop back to the target.
 pub const AUDIO_CAP: Duration = Duration::from_secs(1);
+/// Disk-backed playback (live-with-buffer, seek, a recording) waits once this much
+/// audio is buffered. The sound card then drains it at 1×. Cutting the front would
+/// skip ahead through a rewind.
+pub const PACE_AUDIO: Duration = Duration::from_millis(1500);
 /// For this long after playback starts, audio above target + band is trimmed to that at
 /// once: the probe's backlog arrives in one burst right after the start (measured: up
 /// to ~230 ms extra on an SD channel), nothing has been heard yet so the cut is inaudible,
@@ -425,6 +429,13 @@ impl AudioOut {
     pub fn has_room(&self) -> bool {
         let r = self.ring();
         r.rate() == 0 || r.level() < AUDIO_TARGET + AUDIO_BAND
+    }
+
+    /// False once a disk-backed stream has about [`PACE_AUDIO`] buffered. The demuxer
+    /// waits on this so a file is played at 1×.
+    pub fn paced_room(&self) -> bool {
+        let r = self.ring();
+        r.rate() == 0 || r.level() < PACE_AUDIO
     }
 
     /// Drop buffered audio (track switch, discontinuity, stop). The clock stops until

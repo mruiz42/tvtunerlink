@@ -1,12 +1,16 @@
-//! On-disk MPEG-TS rewind buffer: one file per tune.
+//! On-disk MPEG-TS rewind buffer: one file per 10 s, deleted from the front.
 //!
-//! The tuner delivers in real time. The whole session is appended to `buffer.ts`.
-//! Every [`SEGMENT`] the writer remembers the file offset, which is what Left/Right
-//! jumps to. While paused, nothing is forgotten: if the window hits the cap, ingest
-//! stops and [`RingStatus::full`] is set rather than overwriting the paused spot.
-//! Below 1 GB free, the file also refuses to grow. Bytes already behind the playhead
-//! and past the cap are punched out of the file when the OS allows it, so a long
-//! viewing session does not keep the whole recording.
+//! The tuner delivers in real time. Each [`SEGMENT`] is its own `NNNNNN.ts` in the
+//! session directory. The 30-minute cap is the oldest file being removed, which works
+//! on every filesystem. A punch inside one file does not: it can fail on FAT, exFAT,
+//! a network drive, or a Windows append handle, and a failed punch would leave the
+//! bytes in place with nothing reporting it.
+//!
+//! The reader follows the writer but stays [`LIVE_SLACK`] behind the newest bytes, so
+//! a tuner burst is absorbed by the file instead of the audio ring. Seeks use an index
+//! of random-access packets (PTS and file offset) and land on the preceding keyframe.
+//! While paused, nothing is deleted: if the window hits the cap, ingest stops and
+//! [`RingStatus::full`] is set. Below 1 GB free, the buffer also refuses to grow.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -16,20 +20,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How far one Left/Right step moves.
+/// How far one Left/Right step moves when the stream has no keyframe index yet.
 pub const SEGMENT: Duration = Duration::from_secs(10);
 /// Default rewind cap.
 pub const CAP: Duration = Duration::from_secs(30 * 60);
 /// Don't grow the buffer if the disk would drop under this.
 pub const MIN_FREE: u64 = 1024 * 1024 * 1024;
+/// Live playback stays this far behind the newest byte, so a tuner hiccup lands in
+/// the file instead of the audio device.
+pub const LIVE_SLACK: Duration = Duration::from_millis(1500);
 /// Reader gives up when the live edge is silent this long (and ingest wasn't stopped
 /// on purpose). Longer than the socket stall, so a slow disk doesn't look like a dead tuner.
 const READ_STALL: Duration = Duration::from_secs(8);
+/// How often the free-space check is allowed to hit the filesystem.
+const FREE_CACHE: Duration = Duration::from_secs(1);
+/// A read this close to the readable end is the live edge.
+const LIVE_NEAR: u64 = 65_536;
 
 /// What [`SharedRing::write`] did with the bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteStatus {
-    /// Appended. The reader can see them.
+    /// Appended. The reader can see them once they are older than the live slack.
     Stored,
     /// Not written: the cap is full while paused, or the disk is under the free-space floor.
     /// The caller should keep the bytes and try again; don't drop them on the floor.
@@ -45,18 +56,18 @@ pub struct RingStatus {
     pub full: bool,
     pub disk_low: bool,
     pub at_live: bool,
-    /// How far the reader is behind the newest bookmark, in steps of [`SEGMENT`].
+    /// How far behind the newest data the playhead is.
     pub behind: Duration,
-    /// Approximate time stored (bookmark count × segment length).
+    /// Approximate time stored (segment count × segment length).
     pub buffered: Duration,
-    /// Bookmarks in the window. One file holds all of them.
+    /// Files in the window.
     pub segments: usize,
 }
 
 /// Free bytes available for the ring, or `None` when it can't be asked.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
-/// How to cut and cap the ring. Tests pass a fake free-space answer.
+/// How to cut and cap the ring. Tests pass a fake free-space answer and no slack.
 pub struct RingOpts {
     pub segment: Duration,
     pub cap: Duration,
@@ -65,10 +76,12 @@ pub struct RingOpts {
     /// How long the live edge may sit still before the reader reports the tuner gone.
     /// Restarted whenever a byte arrives.
     pub stall: Duration,
+    /// How far behind the newest byte a sequential read stops. Zero in tests.
+    pub slack: Duration,
 }
 
 impl RingOpts {
-    /// 10 s steps, 30 minutes, stop growing under 1 GB free.
+    /// 10 s files, 30 minutes, stop growing under 1 GB free, play 1.5 s behind live.
     pub fn standard() -> Self {
         Self {
             segment: SEGMENT,
@@ -76,10 +89,11 @@ impl RingOpts {
             min_free: MIN_FREE,
             free: Arc::new(disk_free),
             stall: READ_STALL,
+            slack: LIVE_SLACK,
         }
     }
 
-    /// No disk floor, so a unit test doesn't depend on the machine.
+    /// No disk floor and no live slack, so a unit test doesn't wait or depend on the machine.
     pub fn testing(segment: Duration, cap: Duration) -> Self {
         Self {
             segment,
@@ -87,6 +101,7 @@ impl RingOpts {
             min_free: 0,
             free: Arc::new(|_| Some(u64::MAX)),
             stall: READ_STALL,
+            slack: Duration::ZERO,
         }
     }
 }
@@ -94,30 +109,49 @@ impl RingOpts {
 /// Where a new reader begins.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
-    /// The start of this tune, even if a few bookmarks were written before the reader
+    /// The start of this tune, even if a few segments were written before the reader
     /// was created.
     Oldest,
-    /// The bookmark [`Inner::cursor`] names.
+    /// [`Inner::cursor_off`].
     Cursor,
-    /// The current end of the file (back to live).
+    /// The readable live edge (back to live, still behind the slack).
     Tail,
 }
 
-struct Mark {
+#[derive(Clone, Copy)]
+struct Seg {
     id: u64,
-    offset: u64,
+    /// Session offset of the first byte.
+    start: u64,
+    len: u64,
+}
+
+/// A random-access packet. Seeks land on one of these, not on a file boundary.
+#[derive(Clone, Copy)]
+struct Access {
+    pts_us: i64,
+    /// Session offset of the TS packet.
+    session: u64,
+}
+
+/// One write, so the reader can tell which bytes are still inside the live slack.
+struct Stamp {
+    end: u64,
+    at: Instant,
 }
 
 struct Inner {
     dir: PathBuf,
-    path: PathBuf,
     segment: Duration,
-    max_marks: usize,
+    slack: Duration,
+    max_segs: usize,
     min_free: u64,
     free: FreeSpace,
     stall: Duration,
-    marks: VecDeque<Mark>,
+    segs: VecDeque<Seg>,
+    /// Writer handle for the open tail file.
     file: Option<File>,
+    /// Session offset of the next byte.
     len: u64,
     opened_at: Option<Instant>,
     next_id: u64,
@@ -126,13 +160,25 @@ struct Inner {
     full: bool,
     disk_low: bool,
     origin: Origin,
-    /// Bookmark a seek lands on.
+    /// Segment a segment-step seek lands on.
     cursor: u64,
-    /// Bookmark the current reader is in. Eviction will not pass it.
+    /// Session offset a reader or a seek starts at.
+    cursor_off: u64,
+    /// Segment the current reader is in. Eviction will not pass it.
     reading: Option<u64>,
-    /// Bumped on seek / jump-to-live so the previous reader stops.
+    reading_session: u64,
+    /// Bumped when the reader is replaced, so the previous reader stops.
     reader_gen: u64,
     closed: bool,
+    keys: VecDeque<Access>,
+    stamps: VecDeque<Stamp>,
+    /// Last PTS seen, so a random-access flag can borrow it.
+    last_pts_us: Option<i64>,
+    /// Bytes of a TS packet split across writes. `scan_at` is the session offset of `scan[0]`.
+    scan: Vec<u8>,
+    scan_at: u64,
+    free_at: Option<Instant>,
+    free_bytes: Option<u64>,
 }
 
 struct Owner {
@@ -157,8 +203,8 @@ pub struct SharedRing {
 }
 
 impl SharedRing {
-    /// `dir` is created and removed when the last handle drops. The stream itself is
-    /// `buffer.ts` inside it.
+    /// `dir` is created and removed when the last handle drops. Segments are
+    /// `000001.ts`, `000002.ts`, … inside it.
     pub fn open(dir: impl Into<PathBuf>, opts: RingOpts) -> io::Result<Self> {
         if opts.segment.is_zero() {
             return Err(io::Error::new(
@@ -168,17 +214,16 @@ impl SharedRing {
         }
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        let max_marks = (opts.cap.as_secs().div_ceil(opts.segment.as_secs())).max(1) as usize;
-        let path = dir.join("buffer.ts");
+        let max_segs = (opts.cap.as_secs().div_ceil(opts.segment.as_secs())).max(1) as usize;
         let inner = Inner {
             dir,
-            path,
             segment: opts.segment,
-            max_marks,
+            slack: opts.slack,
+            max_segs,
             min_free: opts.min_free,
             free: opts.free,
             stall: opts.stall,
-            marks: VecDeque::new(),
+            segs: VecDeque::new(),
             file: None,
             len: 0,
             opened_at: None,
@@ -189,9 +234,18 @@ impl SharedRing {
             disk_low: false,
             origin: Origin::Oldest,
             cursor: 0,
+            cursor_off: 0,
             reading: None,
+            reading_session: 0,
             reader_gen: 1,
             closed: false,
+            keys: VecDeque::new(),
+            stamps: VecDeque::new(),
+            last_pts_us: None,
+            scan: Vec::new(),
+            scan_at: 0,
+            free_at: None,
+            free_bytes: None,
         };
         Ok(Self {
             owner: Arc::new(Owner {
@@ -219,7 +273,7 @@ impl SharedRing {
                 "rewind buffer is closed",
             ));
         }
-        if g.min_free > 0 && g.free.as_ref()(&g.dir).is_some_and(|n| n < g.min_free) {
+        if g.disk_blocked(now) {
             g.disk_low = true;
             g.full = true;
             return Ok(WriteStatus::Full);
@@ -232,9 +286,12 @@ impl SharedRing {
             return Ok(WriteStatus::Full);
         }
         if new_window {
-            g.start_window(now)?;
+            g.start_segment(now)?;
         }
+        let at = g.len;
         g.write_all(data)?;
+        g.stamp(now);
+        g.index_bytes(data, at);
         g.full = false;
         g.disk_low = false;
         self.owner.cv.notify_all();
@@ -257,61 +314,48 @@ impl SharedRing {
         Arc::clone(&self.owner.paused_flag)
     }
 
-    /// Move the restart point by `delta` bookmarks. `true` when the player has to reopen
-    /// (the position actually changed).
-    pub fn seek_by(&self, delta: i32) -> bool {
+    /// Move the playhead by `delta` steps of [`SEGMENT`].
+    ///
+    /// `Some(offset)` is the session offset the running player should seek to (a
+    /// keyframe when the index has one). `None` when the position does not change.
+    pub fn seek_by(&self, delta: i32) -> Option<u64> {
         if delta == 0 {
-            return false;
+            return None;
         }
         let mut g = self.lock();
-        if g.marks.is_empty() {
-            return false;
+        if g.segs.is_empty() {
+            return None;
         }
-        // Live playback sits at the end of the file, past the current bookmark.
-        // The first step back lands on that bookmark (the start of this 10 s), unless
-        // the window only just opened — then it would barely move, so step further.
-        if g.origin == Origin::Tail && delta < 0 {
-            let into = g
-                .opened_at
-                .map(|t| Instant::now().saturating_duration_since(t))
-                .unwrap_or(g.segment);
-            if into >= g.segment / 2 {
-                let tail = g.marks.back().map(|m| m.id);
-                g.reading = Some(g.cursor);
-                g.pinned = tail.is_some_and(|t| t != g.cursor);
-                g.origin = Origin::Cursor;
-                g.reader_gen = g.reader_gen.wrapping_add(1);
-                self.owner.cv.notify_all();
-                return true;
-            }
+        let target = if g.keys.is_empty() {
+            g.segment_step(delta)
+        } else {
+            g.key_step(delta)
+        }?;
+        if g.origin == Origin::Cursor && target == g.cursor_off {
+            return None;
         }
-        let ids: Vec<u64> = g.marks.iter().map(|m| m.id).collect();
-        let cur = ids
-            .iter()
-            .position(|id| *id == g.cursor)
-            .unwrap_or(ids.len() - 1);
-        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
-        let new_id = ids[next];
-        if new_id == g.cursor {
-            return false;
-        }
-        let tail = *ids.last().expect("nonempty");
-        g.cursor = new_id;
-        g.reading = Some(new_id);
-        g.pinned = new_id != tail;
-        g.origin = Origin::Cursor;
-        g.reader_gen = g.reader_gen.wrapping_add(1);
+        g.land(target);
         self.owner.cv.notify_all();
-        true
+        Some(target)
     }
 
-    /// Clear pause and pin to the end of the file. `true` when the player has to reopen.
+    /// Where a reader or an in-player seek should start after [`Self::seek_by`] or
+    /// [`Self::jump_live`].
+    pub fn playhead(&self) -> u64 {
+        let g = self.lock();
+        match g.origin {
+            Origin::Cursor => g.cursor_off,
+            Origin::Tail => g.readable_end(Instant::now()),
+            Origin::Oldest => g.segs.front().map(|s| s.start).unwrap_or(0),
+        }
+    }
+
+    /// Clear pause and pin to the readable live edge. `true` when the player has to seek.
     pub fn jump_live(&self) -> bool {
         let mut g = self.lock();
-        let tail = g.marks.back().map(|m| m.id);
+        let tail = g.segs.back().map(|s| s.id);
         let restart = match tail {
-            // Oldest means the viewer has been following the file since the tune.
-            // Already on its last bookmark: Live is a no-op, not another restart.
+            // Already following the tail: Live is a no-op, not another seek.
             Some(tail) => g.pinned || g.cursor != tail || g.origin == Origin::Cursor,
             None => false,
         };
@@ -321,43 +365,39 @@ impl SharedRing {
         self.owner.paused_flag.store(false, Ordering::SeqCst);
         if let Some(tail) = tail {
             g.cursor = tail;
-            g.reading = Some(tail);
         }
-        if restart {
-            g.reader_gen = g.reader_gen.wrapping_add(1);
-        }
+        g.cursor_off = g.readable_end(Instant::now());
         self.owner.cv.notify_all();
         restart
     }
 
     pub fn status(&self) -> RingStatus {
         let g = self.lock();
-        let cur = g
-            .reading
-            .filter(|id| g.marks.iter().any(|m| m.id == *id))
-            .or_else(|| g.marks.iter().any(|m| m.id == g.cursor).then_some(g.cursor));
-        let behind_n = match (g.marks.back().map(|m| m.id), cur) {
-            (Some(tail), Some(cur)) => {
-                let ti = g.marks.iter().position(|m| m.id == tail).unwrap_or(0);
-                let ci = g.marks.iter().position(|m| m.id == cur).unwrap_or(ti);
-                ti.saturating_sub(ci)
-            }
+        let tail = g.segs.back().map(|s| s.id);
+        let cur = if g.pinned {
+            g.cursor
+        } else {
+            g.reading.unwrap_or(g.cursor)
+        };
+        let behind_n = match (tail, g.segs.iter().position(|s| s.id == cur)) {
+            (Some(_), Some(ci)) => g.segs.len().saturating_sub(ci + 1),
             _ => 0,
         };
+        let behind = g.behind(behind_n);
         RingStatus {
             paused: g.paused,
             pinned: g.pinned,
             full: g.full,
             disk_low: g.disk_low,
-            at_live: !g.paused && behind_n == 0,
-            behind: g.segment * behind_n as u32,
-            buffered: g.segment * g.marks.len() as u32,
-            segments: g.marks.len(),
+            at_live: !g.paused && !g.pinned && tail.is_some_and(|id| id == g.cursor),
+            behind,
+            buffered: g.segment * g.segs.len() as u32,
+            segments: g.segs.len(),
         }
     }
 
     /// A reader. Created while the file is still empty, it starts at the first byte
-    /// written. After a seek it starts at that bookmark; after Live, at the end.
+    /// written. After a seek it starts at that offset; after Live, at the readable edge.
     pub fn reader(&self, cancel: Arc<AtomicBool>) -> RingReader {
         let g = self.lock();
         RingReader {
@@ -366,18 +406,21 @@ impl SharedRing {
             epoch: g.reader_gen,
             stall: g.stall,
             origin: g.origin,
-            path: g.path.clone(),
-            offset: 0,
+            dir: g.dir.clone(),
+            pos: 0,
             positioned: false,
             file: None,
+            open_id: None,
             idle: None,
+            wake: None,
+            armed: None,
         }
     }
 
     pub fn close(&self) {
         let mut g = self.lock();
         g.closed = true;
-        // Dropping the file hands the bytes to the kernel. The reader has its own
+        // Dropping the writer hands the tail to the kernel. The reader has its own
         // handle; an fsync here would only stall the thread that closed it.
         g.file.take();
         self.owner.cv.notify_all();
@@ -395,8 +438,24 @@ impl SharedRing {
 }
 
 impl Inner {
+    fn disk_blocked(&mut self, now: Instant) -> bool {
+        if self.min_free == 0 {
+            return false;
+        }
+        let stale = self
+            .free_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= FREE_CACHE);
+        if stale {
+            let n = (self.free)(&self.dir);
+            self.free_at = Some(now);
+            self.free_bytes = n;
+        }
+        // Unknown free space keeps growing: refusing forever would stop the tuner.
+        self.free_bytes.is_some_and(|n| n < self.min_free)
+    }
+
     fn make_room(&mut self) -> bool {
-        while self.marks.len() >= self.max_marks {
+        while self.segs.len() >= self.max_segs {
             if !self.evict_oldest() {
                 return false;
             }
@@ -405,43 +464,44 @@ impl Inner {
     }
 
     fn evict_oldest(&mut self) -> bool {
-        // Keep the open tail, and while paused keep the whole window (don't overwrite
+        // Keep the open tail, and while paused keep the whole window (don't forget
         // the spot the user is sitting on). A seek pins everything from the cursor on.
-        if self.marks.len() <= 1 || self.paused {
+        if self.segs.len() <= 1 || self.paused {
             return false;
         }
-        let id = self.marks[0].id;
+        let id = self.segs[0].id;
         if self.reading == Some(id) {
             return false;
         }
-        if self.pinned {
-            let keep = self.reading.unwrap_or(self.cursor);
-            if id >= keep {
-                return false;
-            }
+        if self.pinned && id >= self.cursor {
+            return false;
         }
-        self.marks.pop_front();
-        if let (Some(file), Some(retain)) =
-            (self.file.as_ref(), self.marks.front().map(|m| m.offset))
-        {
-            release_prefix(file, retain);
+        let seg = self.segs.pop_front().expect("len checked");
+        let path = seg_path(&self.dir, seg.id);
+        if let Err(e) = fs::remove_file(&path) {
+            // The index no longer serves the file. The session directory is removed
+            // when the ring drops, so an orphan here does not outlive the tune.
+            log::warn!("couldn't delete {}: {e}", path.display());
+        }
+        let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
+        self.keys.retain(|k| k.session >= floor);
+        while self.stamps.front().is_some_and(|s| s.end < floor) {
+            self.stamps.pop_front();
         }
         true
     }
 
-    fn start_window(&mut self, now: Instant) -> io::Result<()> {
-        if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            self.file = Some(file);
-        }
+    fn start_segment(&mut self, now: Instant) -> io::Result<()> {
+        self.file.take();
         let id = self.next_id;
         self.next_id += 1;
-        self.marks.push_back(Mark {
+        let path = seg_path(&self.dir, id);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        self.file = Some(file);
+        self.segs.push_back(Seg {
             id,
-            offset: self.len,
+            start: self.len,
+            len: 0,
         });
         self.opened_at = Some(now);
         if !self.pinned {
@@ -457,28 +517,282 @@ impl Inner {
             .ok_or_else(|| io::Error::other("no buffer file"))?;
         file.write_all(data)?;
         self.len += data.len() as u64;
+        if let Some(seg) = self.segs.back_mut() {
+            seg.len += data.len() as u64;
+        }
         Ok(())
+    }
+
+    fn stamp(&mut self, now: Instant) {
+        self.stamps.push_back(Stamp {
+            end: self.len,
+            at: now,
+        });
+        let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
+        while self.stamps.len() > 1 && self.stamps[1].end <= floor {
+            self.stamps.pop_front();
+        }
+    }
+
+    /// Latest session offset a sequential read may return. Bytes newer than the slack
+    /// stay in the file until they age out, which is what absorbs a tuner burst.
+    fn readable_end(&self, now: Instant) -> u64 {
+        if self.closed || self.slack.is_zero() {
+            return self.len;
+        }
+        let Some(limit) = now.checked_sub(self.slack) else {
+            return 0;
+        };
+        self.stamps
+            .iter()
+            .rev()
+            .find(|s| s.at <= limit)
+            .map(|s| s.end)
+            .unwrap_or(0)
+    }
+
+    fn index_bytes(&mut self, data: &[u8], session_base: u64) {
+        if self.scan.is_empty() {
+            self.scan_at = session_base;
+        }
+        self.scan.extend_from_slice(data);
+        self.drain_packets();
+    }
+
+    fn drain_packets(&mut self) {
+        loop {
+            if self.scan.is_empty() {
+                return;
+            }
+            if self.scan[0] != 0x47 {
+                match self.scan.iter().position(|b| *b == 0x47) {
+                    Some(i) if i > 0 => {
+                        self.scan.drain(..i);
+                        self.scan_at += i as u64;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let n = self.scan.len();
+                        self.scan.clear();
+                        self.scan_at += n as u64;
+                        return;
+                    }
+                }
+            }
+            if self.scan.len() < 188 {
+                return;
+            }
+            // A second sync byte confirms the alignment. Without it, wait for more
+            // unless this is all we have of a single packet.
+            if self.scan.len() >= 376 && self.scan[188] != 0x47 {
+                self.scan.drain(..1);
+                self.scan_at += 1;
+                continue;
+            }
+            let at = self.scan_at;
+            let pkt: Vec<u8> = self.scan.drain(..188).collect();
+            self.scan_at += 188;
+            self.note_packet(&pkt, at);
+        }
+    }
+
+    fn note_packet(&mut self, pkt: &[u8], session: u64) {
+        if pkt.len() < 4 || pkt[0] != 0x47 {
+            return;
+        }
+        let pusi = pkt[1] & 0x40 != 0;
+        let afc = (pkt[3] >> 4) & 0b11;
+        let mut off = 4usize;
+        let mut random = false;
+        if afc == 2 || afc == 3 {
+            if pkt.len() < 5 {
+                return;
+            }
+            let afl = pkt[4] as usize;
+            if pkt.len() < 5 + afl {
+                return;
+            }
+            if afl > 0 && pkt[5] & 0x40 != 0 {
+                random = true;
+            }
+            off = 5 + afl;
+        }
+        if (afc == 1 || afc == 3)
+            && pusi
+            && let Some(pts) = pes_pts(&pkt[off..])
+        {
+            self.last_pts_us = Some(pts_to_us(pts));
+        }
+        if !random {
+            return;
+        }
+        let Some(pts_us) = self.last_pts_us else {
+            return;
+        };
+        if self.segs.iter().rev().any(|s| s.start <= session) {
+            self.keys.push_back(Access { pts_us, session });
+        }
+    }
+
+    fn reference_session(&self) -> u64 {
+        if self.pinned || self.origin == Origin::Cursor {
+            self.cursor_off
+        } else if self.origin == Origin::Tail {
+            self.readable_end(Instant::now())
+        } else if self.reading.is_some() {
+            self.reading_session
+        } else {
+            self.len
+        }
+    }
+
+    fn pts_at(&self, session: u64) -> Option<i64> {
+        self.keys
+            .iter()
+            .rev()
+            .find(|k| k.session <= session)
+            .map(|k| k.pts_us)
+    }
+
+    fn behind(&self, steps: usize) -> Duration {
+        let cur = self.reference_session();
+        if let (Some(newest), Some(here)) = (self.pts_at(self.len), self.pts_at(cur))
+            && newest > here
+        {
+            return Duration::from_micros((newest - here) as u64);
+        }
+        self.segment * steps as u32
+    }
+
+    /// Bookmark step, used until the first keyframe has been indexed.
+    fn segment_step(&mut self, delta: i32) -> Option<u64> {
+        // Live playback sits at the end of the tail file. The first step back lands
+        // on that file's start (the start of this 10 s) when we're already well into
+        // it; otherwise it would barely move, so step further.
+        if self.origin == Origin::Tail && delta < 0 {
+            let into = self
+                .opened_at
+                .map(|t| Instant::now().saturating_duration_since(t))
+                .unwrap_or(self.segment);
+            if into >= self.segment / 2 {
+                let seg = self.segs.back().copied()?;
+                return Some(seg.start);
+            }
+        }
+        let ids: Vec<u64> = self.segs.iter().map(|s| s.id).collect();
+        let cur = ids
+            .iter()
+            .position(|id| *id == self.cursor)
+            .unwrap_or(ids.len() - 1);
+        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        let id = ids[next];
+        let seg = self.segs.iter().find(|s| s.id == id).copied()?;
+        if self.origin == Origin::Cursor && seg.start == self.cursor_off {
+            return None;
+        }
+        Some(seg.start)
+    }
+
+    /// Nearest preceding keyframe about `delta` segment-lengths from the playhead.
+    fn key_step(&self, delta: i32) -> Option<u64> {
+        let from = self.reference_session();
+        let reference = self
+            .pts_at(from)
+            .or_else(|| self.keys.back().map(|k| k.pts_us))?;
+        let step = self.segment.as_micros() as i64 * i64::from(delta);
+        let target = reference.saturating_add(step);
+        let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
+        let key = if delta < 0 {
+            self.keys
+                .iter()
+                .rev()
+                .find(|k| k.pts_us <= target && k.session >= floor)
+        } else {
+            self.keys
+                .iter()
+                .rev()
+                .find(|k| k.pts_us <= target && k.session > from && k.session >= floor)
+                .or_else(|| {
+                    self.keys
+                        .iter()
+                        .find(|k| k.pts_us >= target && k.session > from && k.session >= floor)
+                })
+        }?;
+        if key.session == from {
+            return None;
+        }
+        Some(key.session)
+    }
+
+    fn land(&mut self, session: u64) {
+        let end = self.readable_end(Instant::now());
+        self.cursor_off = session;
+        if let Some(seg) = self.segs.iter().rev().find(|s| s.start <= session) {
+            self.cursor = seg.id;
+        }
+        // Anywhere short of the readable edge is a rewind, even when the whole
+        // window is smaller than a single read.
+        self.pinned = session < end;
+        self.origin = if self.pinned {
+            Origin::Cursor
+        } else {
+            Origin::Tail
+        };
+        self.reading = Some(self.cursor);
+        self.reading_session = session;
     }
 }
 
-enum Open {
-    Ready,
-    Wait,
-    Eof,
+fn seg_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:06}.ts"))
 }
 
-/// `Read` over the one buffer file, from a start offset forward, blocking at the live edge.
+fn pts_to_us(pts90: i64) -> i64 {
+    pts90.saturating_mul(1_000_000) / 90_000
+}
+
+/// PTS from a PES header, in 90 kHz ticks. `None` when this payload isn't a PES with a PTS.
+fn pes_pts(payload: &[u8]) -> Option<i64> {
+    if payload.len() < 14 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+        return None;
+    }
+    if payload[7] & 0x80 == 0 {
+        return None;
+    }
+    let p = &payload[9..14];
+    Some(
+        ((i64::from(p[0]) & 0x0e) << 29)
+            | (i64::from(p[1]) << 22)
+            | ((i64::from(p[2]) & 0xfe) << 14)
+            | (i64::from(p[3]) << 7)
+            | ((i64::from(p[4]) & 0xfe) >> 1),
+    )
+}
+
+enum Pull {
+    Bytes(usize),
+    Eof,
+    Wait,
+}
+
+/// `Read` + `Seek` over the segment files, in session order, blocking at the live slack.
 pub struct RingReader {
     owner: Arc<Owner>,
     cancel: Arc<AtomicBool>,
     epoch: u64,
     stall: Duration,
     origin: Origin,
-    path: PathBuf,
-    offset: u64,
+    dir: PathBuf,
+    pos: u64,
     positioned: bool,
     file: Option<File>,
+    open_id: Option<u64>,
     idle: Option<Instant>,
+    /// Set by the player while a seek is waiting. Checked only once `armed` is set,
+    /// so the demuxer's probe is not aborted by a seek that arrives while it opens.
+    wake: Option<Arc<AtomicBool>>,
+    armed: Option<Arc<AtomicBool>>,
 }
 
 impl RingReader {
@@ -486,86 +800,215 @@ impl RingReader {
         self.owner.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `true` when this reader should return end-of-stream. A seek bumps the generation
-    /// before the old player is cancelled; wait for that cancel so the end is not
-    /// reported as "the broadcast ended" (which would retune).
+    /// The demuxer calls this with the flags it raises once the stream is open.
+    pub fn watch_seek(&mut self, wake: Arc<AtomicBool>, armed: Arc<AtomicBool>) {
+        self.wake = Some(wake);
+        self.armed = Some(armed);
+    }
+
+    fn seek_pending(&self) -> bool {
+        self.armed
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::SeqCst))
+            && self.wake.as_ref().is_some_and(|w| w.load(Ordering::SeqCst))
+    }
+
+    /// `true` when this reader should return end-of-stream. A replaced reader waits
+    /// for cancel so the end is not reported as "the broadcast ended" (which would retune).
     fn finish(&self) -> bool {
+        let cancel = Arc::clone(&self.cancel);
         let replaced = self.lock().reader_gen != self.epoch;
-        if self.cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return true;
         }
         if !replaced {
             return false;
         }
-        while !self.cancel.load(Ordering::Relaxed) {
+        while !cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
     }
 
-    fn wait(&self) {
-        let g = self.lock();
-        let _ = self
-            .owner
-            .cv
-            .wait_timeout(g, Duration::from_millis(200))
-            .unwrap_or_else(|e| e.into_inner());
-    }
-
-    fn start_offset(origin: Origin, cursor: u64, len: u64, marks: &VecDeque<Mark>) -> u64 {
-        match origin {
-            Origin::Oldest => marks.front().map(|m| m.offset).unwrap_or(0),
-            Origin::Tail => len,
-            Origin::Cursor => marks
-                .iter()
-                .find(|m| m.id == cursor)
-                .map(|m| m.offset)
-                .unwrap_or(len),
-        }
-    }
-
-    fn open_at(&mut self) -> io::Result<Open> {
-        let offset = if self.positioned {
-            let keep = self.lock().marks.front().map(|m| m.offset).unwrap_or(0);
-            self.offset.max(keep)
-        } else {
-            let g = self.lock();
-            if g.marks.is_empty() {
-                return Ok(if g.closed { Open::Eof } else { Open::Wait });
+    fn place(&mut self) {
+        if self.positioned {
+            let start = self.lock().segs.front().map(|s| s.start).unwrap_or(0);
+            if self.pos < start {
+                self.pos = start;
+                self.file = None;
+                self.open_id = None;
             }
-            Self::start_offset(self.origin, g.cursor, g.len, &g.marks)
-        };
-        self.offset = offset;
-        self.positioned = true;
-        {
-            let mut g = self.lock();
-            if g.reader_gen == self.epoch {
-                g.reading = g
-                    .marks
-                    .iter()
-                    .rev()
-                    .find(|m| m.offset <= offset)
-                    .map(|m| m.id);
-            }
-        }
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        self.file = Some(file);
-        self.idle = None;
-        Ok(Open::Ready)
-    }
-
-    fn note_reading(&mut self) {
-        let mut g = self.lock();
-        if g.reader_gen != self.epoch {
             return;
         }
-        g.reading = g
-            .marks
-            .iter()
-            .rev()
-            .find(|m| m.offset <= self.offset)
-            .map(|m| m.id);
+        let pos = {
+            let g = self.lock();
+            match self.origin {
+                Origin::Oldest => g.segs.front().map(|s| s.start).unwrap_or(0),
+                Origin::Tail => g.readable_end(Instant::now()),
+                Origin::Cursor => g.cursor_off,
+            }
+        };
+        self.pos = pos;
+        self.positioned = true;
+    }
+
+    fn note(&mut self) {
+        let pos = self.pos;
+        let epoch = self.epoch;
+        let mut g = self.lock();
+        if g.reader_gen != epoch {
+            return;
+        }
+        g.reading_session = pos;
+        g.reading = g.segs.iter().rev().find(|s| s.start <= pos).map(|s| s.id);
+        let end = g.readable_end(Instant::now());
+        let tail = g.segs.back().map(|s| s.id);
+        // Caught the readable edge: the label can say Live again. A seek inside the
+        // slack still counts, because that slack is where live playback sits.
+        if g.reading == tail && pos + LIVE_NEAR >= end && !g.paused {
+            g.pinned = false;
+            g.origin = Origin::Tail;
+            if let Some(id) = tail {
+                g.cursor = id;
+            }
+            g.cursor_off = end;
+        }
+    }
+
+    fn pull(&mut self, buf: &mut [u8]) -> io::Result<Pull> {
+        self.place();
+        loop {
+            if self.seek_pending() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "seek"));
+            }
+            let view = {
+                let g = self.lock();
+                let end = g.readable_end(Instant::now());
+                let seg = g.segs.iter().rev().find(|s| s.start <= self.pos).copied();
+                (end, seg, g.closed, g.len)
+            };
+            let (end, seg, closed, len) = view;
+            let Some(seg) = seg else {
+                return Ok(if closed { Pull::Eof } else { Pull::Wait });
+            };
+            if self.pos >= seg.start + seg.len {
+                let next = {
+                    let g = self.lock();
+                    g.segs.iter().find(|s| s.start > seg.start).map(|s| s.start)
+                };
+                if let Some(start) = next {
+                    if self.pos < start {
+                        self.pos = start;
+                    }
+                    self.file = None;
+                    self.open_id = None;
+                    continue;
+                }
+                if closed && self.pos >= len {
+                    return Ok(Pull::Eof);
+                }
+                return Ok(Pull::Wait);
+            }
+            if self.pos >= end && !(closed && self.pos >= len) {
+                return Ok(Pull::Wait);
+            }
+            self.open_at(&seg)?;
+            let n = match self.file.as_mut().expect("just opened").read(buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n > 0 {
+                self.pos += n as u64;
+                return Ok(Pull::Bytes(n));
+            }
+            let grown = {
+                let g = self.lock();
+                g.segs
+                    .iter()
+                    .find(|s| s.id == seg.id)
+                    .map(|s| s.len)
+                    .unwrap_or(seg.len)
+            };
+            if self.pos < seg.start + grown {
+                // Windows does not always show an append on the handle that was open
+                // before it. Reopen on the next pull; don't spin if it is still short.
+                self.file = None;
+                self.open_id = None;
+            }
+            if closed && self.pos >= len {
+                return Ok(Pull::Eof);
+            }
+            return Ok(Pull::Wait);
+        }
+    }
+
+    fn open_at(&mut self, seg: &Seg) -> io::Result<()> {
+        if self.open_id == Some(seg.id) && self.file.is_some() {
+            return Ok(());
+        }
+        let mut file = File::open(seg_path(&self.dir, seg.id))?;
+        file.seek(SeekFrom::Start(self.pos.saturating_sub(seg.start)))?;
+        self.file = Some(file);
+        self.open_id = Some(seg.id);
+        self.idle = None;
+        Ok(())
+    }
+
+    /// Wait until a byte is readable, a seek arrives, or the stall timer fires.
+    /// The length check and the wait share the lock, so a write in between cannot
+    /// be missed for the whole timeout.
+    fn block(&mut self) -> io::Result<()> {
+        let cancel = Arc::clone(&self.cancel);
+        let wake = self.wake.clone();
+        let armed = self.armed.clone();
+        let epoch = self.epoch;
+        let stall = self.stall;
+        let pos = self.pos;
+        let mut idle = self.idle;
+        let mut g = self.lock();
+        let result = loop {
+            let seek = armed.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
+                && wake.as_ref().is_some_and(|w| w.load(Ordering::SeqCst));
+            if seek {
+                break Err(io::Error::new(io::ErrorKind::Interrupted, "seek"));
+            }
+            if cancel.load(Ordering::Relaxed) || g.reader_gen != epoch {
+                break Ok(());
+            }
+            let end = g.readable_end(Instant::now());
+            if pos < end {
+                break Ok(());
+            }
+            let floor = g.segs.front().map(|s| s.start).unwrap_or(0);
+            if pos < floor {
+                break Ok(());
+            }
+            if g.closed && pos >= g.len {
+                break Ok(());
+            }
+            if g.len > end || g.paused || g.full || g.disk_low {
+                // Young bytes, or ingest is holding on purpose: the tuner is not gone.
+                idle = None;
+            } else {
+                let started = *idle.get_or_insert_with(Instant::now);
+                if started.elapsed() >= stall {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no data from the tuner",
+                    ));
+                }
+            }
+            g = self
+                .owner
+                .cv
+                .wait_timeout(g, Duration::from_millis(200))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        drop(g);
+        self.idle = idle;
+        result
     }
 }
 
@@ -578,143 +1021,51 @@ impl Read for RingReader {
             if self.finish() {
                 return Ok(0);
             }
-            if self.file.is_none() {
-                match self.open_at()? {
-                    Open::Ready => continue,
-                    Open::Wait => {
-                        self.wait();
-                        continue;
-                    }
-                    Open::Eof => return Ok(0),
+            if self.seek_pending() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "seek"));
+            }
+            match self.pull(buf)? {
+                Pull::Bytes(n) => {
+                    self.idle = None;
+                    self.note();
+                    return Ok(n);
                 }
-            }
-            let n = match self.file.as_mut().expect("open").read(buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            if n > 0 {
-                self.offset += n as u64;
-                self.idle = None;
-                self.note_reading();
-                return Ok(n);
-            }
-            // Caught up with the writer, or this handle can't see the append yet.
-            let (len, closed, held) = {
-                let g = self.lock();
-                (g.len, g.closed, g.full || g.disk_low)
-            };
-            if self.offset < len {
-                // Windows does not always surface an append on the same handle.
-                self.file = None;
-                continue;
-            }
-            if closed {
-                return Ok(0);
-            }
-            if held {
-                self.idle = None;
-            } else {
-                let started = *self.idle.get_or_insert_with(Instant::now);
-                if started.elapsed() >= self.stall {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "no data from the tuner",
-                    ));
-                }
-            }
-            self.wait();
-            // Same handle on Unix: the next read sees bytes appended after the last EOF.
-            #[cfg(windows)]
-            {
-                self.file = None;
+                Pull::Eof => return Ok(0),
+                Pull::Wait => self.block()?,
             }
         }
     }
 }
 
-/// Forget `retain_from` bytes at the front of `file`. Failure leaves them in place;
-/// the reader still starts at the retained bookmark, so the only cost is disk.
-fn release_prefix(file: &File, retain_from: u64) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let align = 4096u64;
-        let len = retain_from - (retain_from % align);
-        if len == 0 {
-            return;
-        }
-        let _ = unsafe {
-            libc::fallocate(
-                file.as_raw_fd(),
-                libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE,
-                0,
-                len as libc::off_t,
-            )
+impl Seek for RingReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let (len, floor) = {
+            let g = self.lock();
+            (g.len, g.segs.front().map(|s| s.start).unwrap_or(0))
         };
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        #[repr(C)]
-        struct Punch {
-            flags: u32,
-            reserved: u32,
-            offset: i64,
-            length: i64,
-        }
-        let align = 4096u64;
-        let len = retain_from - (retain_from % align);
-        if len == 0 {
-            return;
-        }
-        let hole = Punch {
-            flags: 0,
-            reserved: 0,
-            offset: 0,
-            length: len as i64,
+        let cur = if self.positioned { self.pos } else { 0 };
+        let raw = match pos {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(d) => add_off(cur, d)?,
+            SeekFrom::End(d) => add_off(len, d)?,
         };
-        // F_PUNCHHOLE
-        unsafe {
-            libc::fcntl(file.as_raw_fd(), 99, &hole);
-        }
+        self.pos = raw.max(floor);
+        self.positioned = true;
+        self.file = None;
+        self.open_id = None;
+        self.idle = None;
+        self.note();
+        Ok(self.pos)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        let align = 65_536u64;
-        let len = retain_from - (retain_from % align);
-        if len == 0 {
-            return;
-        }
-        unsafe {
-            let mut returned = 0u32;
-            let handle = file.as_raw_handle();
-            windows_ioctl(
-                handle,
-                FSCTL_SET_SPARSE,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-            );
-            let range = [0i64, len as i64];
-            windows_ioctl(
-                handle,
-                FSCTL_SET_ZERO_DATA,
-                range.as_ptr().cast(),
-                std::mem::size_of_val(&range) as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-            );
-        }
+}
+
+fn add_off(base: u64, delta: i64) -> io::Result<u64> {
+    if delta >= 0 {
+        base.checked_add(delta as u64)
+    } else {
+        base.checked_sub(delta.unsigned_abs())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = (file, retain_from);
-    }
+    .ok_or_else(|| io::Error::other("seek out of range"))
 }
 
 /// Free bytes on the volume holding `path` (the directory must exist). `None` if it
@@ -758,11 +1109,6 @@ pub fn disk_free(path: &Path) -> Option<u64> {
 }
 
 #[cfg(windows)]
-const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
-#[cfg(windows)]
-const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
-
-#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetDiskFreeSpaceExW(
@@ -770,16 +1116,6 @@ unsafe extern "system" {
         free_to_caller: *mut u64,
         total: *mut u64,
         total_free: *mut u64,
-    ) -> i32;
-    fn DeviceIoControl(
-        handle: *mut core::ffi::c_void,
-        code: u32,
-        in_buf: *const core::ffi::c_void,
-        in_len: u32,
-        out_buf: *mut core::ffi::c_void,
-        out_len: u32,
-        returned: *mut u32,
-        overlapped: *mut core::ffi::c_void,
     ) -> i32;
 }
 
@@ -793,30 +1129,6 @@ unsafe fn windows_free(
     unsafe { GetDiskFreeSpaceExW(dir, free_to_caller, total, total_free) }
 }
 
-#[cfg(windows)]
-unsafe fn windows_ioctl(
-    handle: *mut core::ffi::c_void,
-    code: u32,
-    input: *const core::ffi::c_void,
-    input_len: u32,
-    output: *mut core::ffi::c_void,
-    output_len: u32,
-    returned: *mut u32,
-) -> i32 {
-    unsafe {
-        DeviceIoControl(
-            handle,
-            code,
-            input,
-            input_len,
-            output,
-            output_len,
-            returned,
-            core::ptr::null_mut(),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU64;
@@ -827,6 +1139,15 @@ mod tests {
         static N: AtomicU64 = AtomicU64::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("tvtunerlink-ring-{}-{id}", std::process::id()))
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
     }
 
     fn read_all(ring: &SharedRing, cancel: &Arc<AtomicBool>) -> Vec<u8> {
@@ -861,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn every_window_is_the_same_file() {
+    fn each_window_is_its_own_file() {
         let dir = scratch();
         let ring = SharedRing::open(
             &dir,
@@ -872,18 +1193,15 @@ mod tests {
         ring.write(b"AAA", t0).unwrap();
         ring.write(b"BBB", t0 + Duration::from_secs(10)).unwrap();
         ring.write(b"CCC", t0 + Duration::from_secs(20)).unwrap();
-        let names: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["buffer.ts"]);
+        assert_eq!(names(&dir), ["000001.ts", "000002.ts", "000003.ts"]);
         assert_eq!(ring.status().segments, 3);
     }
 
     #[test]
-    fn the_cap_drops_segments_already_behind_live() {
+    fn the_cap_deletes_the_oldest_file() {
+        let dir = scratch();
         let ring = SharedRing::open(
-            scratch(),
+            &dir,
             RingOpts::testing(Duration::from_secs(10), Duration::from_secs(20)),
         )
         .unwrap();
@@ -894,6 +1212,7 @@ mod tests {
         let st = ring.status();
         assert_eq!(st.segments, 2, "30 s of writes into a 20 s cap");
         assert!(!st.full);
+        assert_eq!(names(&dir), ["000002.ts", "000003.ts"]);
         ring.seek_by(-10);
         ring.close();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -919,7 +1238,7 @@ mod tests {
         assert!(st.full && st.paused);
         assert_eq!(st.segments, 2);
         ring.set_paused(false);
-        // Room again: the next window may drop the oldest bookmark, but the bytes we
+        // Room again: the next window may drop the oldest file, but the bytes we
         // refused are absent.
         ring.seek_by(-10);
         ring.close();
@@ -935,6 +1254,7 @@ mod tests {
             min_free: 1_000,
             free: Arc::new(|_| Some(0)),
             stall: READ_STALL,
+            slack: Duration::ZERO,
         };
         let ring = SharedRing::open(scratch(), opts).unwrap();
         assert_eq!(
@@ -956,10 +1276,10 @@ mod tests {
         ring.write(b"A", t0).unwrap();
         ring.write(b"B", t0 + Duration::from_secs(10)).unwrap();
         ring.write(b"C", t0 + Duration::from_secs(20)).unwrap();
-        assert!(ring.seek_by(-1));
+        assert!(ring.seek_by(-1).is_some());
         assert!(ring.status().pinned);
         assert_eq!(ring.status().behind, Duration::from_secs(10));
-        assert!(!ring.seek_by(0));
+        assert!(ring.seek_by(0).is_none());
         assert!(ring.jump_live());
         assert!(ring.status().at_live);
         assert!(!ring.jump_live());
@@ -975,6 +1295,7 @@ mod tests {
             min_free: 0,
             free: Arc::new(|_| Some(u64::MAX)),
             stall: Duration::from_millis(300),
+            slack: Duration::ZERO,
         };
         let ring = SharedRing::open(scratch(), opts).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1011,6 +1332,7 @@ mod tests {
             min_free: 0,
             free: Arc::new(|_| Some(u64::MAX)),
             stall: Duration::from_millis(200),
+            slack: Duration::ZERO,
         };
         let ring = SharedRing::open(scratch(), opts).unwrap();
         ring.write(b"A", Instant::now()).unwrap();
@@ -1023,8 +1345,111 @@ mod tests {
     }
 
     #[test]
+    fn a_write_while_the_reader_waits_is_not_stuck_for_the_poll() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(60), Duration::from_secs(120)),
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reading = ring.clone();
+        let worker = std::thread::spawn(move || {
+            let mut reader = reading.reader(cancel);
+            let mut buf = [0u8; 4];
+            let started = Instant::now();
+            let n = reader.read(&mut buf).unwrap();
+            (n, buf[0], started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let wrote = Instant::now();
+        ring.write(b"Q", Instant::now()).unwrap();
+        let (n, byte, _) = worker.join().unwrap();
+        assert_eq!((n, byte), (1, b'Q'));
+        assert!(
+            wrote.elapsed() < Duration::from_millis(150),
+            "waited {:?}",
+            wrote.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_reader_does_not_see_bytes_inside_the_live_slack() {
+        let mut opts = RingOpts::testing(Duration::from_secs(60), Duration::from_secs(120));
+        opts.slack = Duration::from_millis(400);
+        let ring = SharedRing::open(scratch(), opts).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reading = ring.clone();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let got2 = Arc::clone(&got);
+        let worker = std::thread::spawn(move || {
+            let mut reader = reading.reader(cancel);
+            let mut buf = [0u8; 4];
+            let n = reader.read(&mut buf).unwrap();
+            got2.lock().unwrap().extend_from_slice(&buf[..n]);
+        });
+        ring.write(b"Z", Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            got.lock().unwrap().is_empty(),
+            "a byte younger than the slack was readable"
+        );
+        worker.join().unwrap();
+        assert_eq!(got.lock().unwrap().as_slice(), b"Z");
+    }
+
+    #[test]
+    fn a_step_back_lands_on_the_preceding_keyframe() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        // One segment: the files are the cap, the index is what the seek uses.
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0).unwrap();
+        ring.write(&ts_key(20 * 90_000, b'C'), t0).unwrap();
+        let at = ring.seek_by(-1).expect("step back");
+        assert_eq!(at, 188, "the 10 s keyframe, not the start of the file");
+        ring.close();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let got = read_all(&ring, &cancel);
+        assert_eq!(got.len(), 188 * 2);
+        assert_eq!(got[187], b'B');
+        assert_eq!(got[188 + 187], b'C');
+    }
+
+    #[test]
     fn disk_free_on_the_temp_dir_is_some() {
         let d = std::env::temp_dir();
         assert!(disk_free(&d).is_some());
+    }
+
+    /// One 188-byte TS packet: random-access PES with a PTS, marker in the last byte.
+    fn ts_key(pts90: i64, marker: u8) -> [u8; 188] {
+        let mut p = [0xffu8; 188];
+        p[0] = 0x47;
+        p[1] = 0x41; // payload-unit start, pid 0x100
+        p[2] = 0x00;
+        p[3] = 0x30; // adaptation + payload
+        p[4] = 1;
+        p[5] = 0x40; // random_access_indicator
+        let pes = &mut p[6..];
+        pes[0] = 0;
+        pes[1] = 0;
+        pes[2] = 1;
+        pes[3] = 0xe0;
+        pes[4] = 0;
+        pes[5] = 0;
+        pes[6] = 0x80;
+        pes[7] = 0x80; // PTS only
+        pes[8] = 5;
+        pes[9] = (((pts90 >> 29) as u8) & 0x0e) | 0x21;
+        pes[10] = (pts90 >> 22) as u8;
+        pes[11] = (((pts90 >> 14) as u8) & 0xfe) | 1;
+        pes[12] = (pts90 >> 7) as u8;
+        pes[13] = (((pts90 as u8) << 1) & 0xfe) | 1;
+        p[187] = marker;
+        p
     }
 }

@@ -404,6 +404,18 @@ impl VideoPipeline {
         self.finish(raw)
     }
 
+    /// Drop pictures still inside the decoder (a seek). `avcodec_flush_buffers`, not an
+    /// end-of-stream drain, so the hardware decoder stays open. The next keyframe
+    /// starts a new run; if that decoder then keeps failing, the usual software
+    /// fallback replaces it.
+    pub fn discard(&mut self) {
+        self.dec.dec.flush();
+        self.deint.reset();
+        self.seen_key = false;
+        self.first_key_pts = None;
+        self.errors_since_frame = 0;
+    }
+
     /// End of stream: the frames still inside the decoder and the deinterlacer.
     pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
         let mut raw = Vec::new();

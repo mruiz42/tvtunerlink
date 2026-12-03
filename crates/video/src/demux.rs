@@ -11,7 +11,7 @@
 //! data streams (SCTE-35 etc.). PTS are unwrapped to i64 (the 33-bit counter wraps every
 //! 26.5 h); libavformat corrects most wraps itself, this is the safety net.
 
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -201,6 +201,85 @@ impl Demuxer {
             }
         }
         Err(last_err.unwrap_or(Error::NoVideo))
+    }
+
+    /// Open a seekable TS source (the rewind ring, a recording). One probe: the reader
+    /// is moved into FFmpeg, so a failed open cannot be retried over the same bytes.
+    /// `wake` is raised for a seek; it aborts a blocked read only once `armed` is set,
+    /// which the caller does after this returns, so the probe itself is not cancelled
+    /// by a seek that arrives while the stream is opening.
+    pub fn open_seekable<R: Read + Seek + Send + 'static>(
+        reader: R,
+        cancel: Arc<AtomicBool>,
+        wake: Arc<AtomicBool>,
+        armed: Arc<AtomicBool>,
+    ) -> Result<Self, Error> {
+        crate::init();
+        let io = ff::format::context::StreamIo::from_read_seek_with_capacity(reader, 65_536)?;
+        let mut opts = ff::Dictionary::new();
+        // The retry budget of [`Demuxer::open`], in one pass.
+        opts.set("probesize", "2000000");
+        opts.set("analyzeduration", "2000000");
+        opts.set("fpsprobesize", "0");
+        let input = ff::format::input_from_stream_with_interrupt(
+            io,
+            Some("stream.ts"),
+            Some(opts),
+            move || {
+                cancel.load(Ordering::Relaxed)
+                    || (armed.load(Ordering::Relaxed) && wake.load(Ordering::Relaxed))
+            },
+        )?;
+        let mut d = Self {
+            input,
+            video: None,
+            tracks: Vec::new(),
+            selected: None,
+            unwrap: Vec::new(),
+            nb_streams: 0,
+            tracks_changed: false,
+        };
+        d.scan_streams();
+        if d.video.is_none() {
+            return Err(Error::NoVideo);
+        }
+        Ok(d)
+    }
+
+    /// Seek to a byte offset. The index already picked a keyframe; MPEG-TS then
+    /// resyncs on the next 0x47. PTS unwrap restarts so the jump is not a 33-bit wrap.
+    pub fn seek_byte(&mut self, pos: u64) -> Result<(), Error> {
+        self.input.clear_interrupt();
+        self.input.clear_eof();
+        // AVSEEK_FLAG_BYTE. A timestamp seek on a growing custom-I/O TS has no
+        // index to land on. If the demuxer refuses the flag, move the I/O and
+        // drop its buffered packet anyway: the next read starts at `pos`.
+        const AVSEEK_FLAG_BYTE: i32 = 2;
+        let pos = i64::try_from(pos).unwrap_or(i64::MAX);
+        let ctx = unsafe { self.input.as_mut_ptr() };
+        let ret = unsafe { ffi::avformat_seek_file(ctx, -1, pos, pos, pos, AVSEEK_FLAG_BYTE) };
+        if ret < 0 {
+            self.input.clear_interrupt();
+            self.input.clear_eof();
+            let io = unsafe {
+                let pb = (*ctx).pb;
+                if pb.is_null() {
+                    return Err(ff::Error::from(ret).into());
+                }
+                ffi::avio_seek(pb, pos, 0)
+            };
+            if io < 0 {
+                return Err(ff::Error::from(io as i32).into());
+            }
+            let flushed = unsafe { ffi::avformat_flush(ctx) };
+            if flushed < 0 {
+                return Err(ff::Error::from(flushed).into());
+            }
+        }
+        for u in &mut self.unwrap {
+            *u = PtsUnwrap::default();
+        }
+        Ok(())
     }
 
     /// Re-read the streams (at open, and when the PMT adds streams later).

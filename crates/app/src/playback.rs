@@ -11,7 +11,7 @@
 //! - While tuning, the last picture stays, dimmed, with "Tuning…"; the first decoded
 //!   picture shows at once, and clocked playback starts when the audio is ready.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,7 @@ use device::{
     CancelToken, Channel, Device, RingOpts, SharedRing, StreamOpts, TuneError, TunerStatus,
     TunerStream,
 };
+use video::player::ReadSeek;
 use video::{
     AudioOut, Codec, Frame, HwMode, Player, PlayerEvent, PlayerOpts, Presenter, StopReason, Track,
 };
@@ -299,10 +300,10 @@ impl Playback {
         let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
             return false;
         };
-        if !ring.seek_by(delta) {
+        let Some(pos) = ring.seek_by(delta) else {
             return false;
-        }
-        self.restart_shift();
+        };
+        self.seek_player(pos);
         true
     }
 
@@ -313,9 +314,21 @@ impl Playback {
         let restart = ring.jump_live();
         self.out.set_hold(false);
         if restart {
-            self.restart_shift();
+            self.seek_player(ring.playhead());
         }
         true
+    }
+
+    /// Move the running player. The decoder stays up; a fresh presenter forgets the
+    /// pictures from before the seek so they are not treated as a timestamp jump.
+    fn seek_player(&mut self, pos: u64) {
+        if let Some(player) = self.session.as_ref().and_then(|s| s.player.as_ref()) {
+            player.request_seek(pos);
+            while player.frames.try_recv().is_ok() {}
+        }
+        self.presenter = Presenter::new();
+        self.shown = None;
+        self.upload = None;
     }
 
     /// Play a finished recording through the same demuxer. Pause works; seeking doesn't
@@ -329,12 +342,12 @@ impl Playback {
         // Same paced path as rewind: a file can be read faster than realtime, and the
         // live audio ring would skip ahead through it.
         let player = Player::start_shift(
-            move |_| {
+            move |_io| {
                 Ok(Box::new(HoldRead {
                     inner: file,
                     hold: hold2,
                     stop: stop2,
-                }))
+                }) as Box<dyn ReadSeek>)
             },
             Arc::new(AtomicBool::new(false)),
             self.out.clone(),
@@ -372,33 +385,6 @@ impl Playback {
             deinterlace: self.opts.deinterlace,
             language: self.opts.language.clone(),
             track: self.opts.forced_track,
-        }
-    }
-
-    fn restart_shift(&mut self) {
-        let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
-            return;
-        };
-        if let Some(s) = &mut self.session
-            && let Some(p) = s.player.take()
-        {
-            p.stop();
-        }
-        let paused = ring.paused_flag();
-        let for_read = ring.clone();
-        let player = Player::start_shift(
-            move |cancel| Ok(Box::new(for_read.reader(cancel))),
-            paused,
-            self.out.clone(),
-            self.player_opts(),
-        );
-        // start_shift resets the audio clock; put the hold back if we're still paused.
-        self.out.set_hold(ring.paused());
-        self.presenter = Presenter::new();
-        self.shown = None;
-        self.upload = None;
-        if let Some(s) = &mut self.session {
-            s.player = Some(player);
         }
     }
 
@@ -529,7 +515,11 @@ impl Playback {
                             let paused = ring.paused_flag();
                             let for_read = ring.clone();
                             s.player = Some(Player::start_shift(
-                                move |cancel| Ok(Box::new(for_read.reader(cancel))),
+                                move |io| {
+                                    let mut reader = for_read.reader(io.cancel);
+                                    reader.watch_seek(io.wake, io.armed);
+                                    Ok(Box::new(reader) as Box<dyn ReadSeek>)
+                                },
                                 paused,
                                 self.out.clone(),
                                 opts,
@@ -872,6 +862,12 @@ impl<R: Read> Read for HoldRead<R> {
             std::thread::sleep(Duration::from_millis(30));
         }
         self.inner.read(buf)
+    }
+}
+
+impl<R: Read + Seek> Seek for HoldRead<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 

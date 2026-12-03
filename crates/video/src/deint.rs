@@ -56,6 +56,12 @@ pub fn to_us(pts: i64, tb: (i32, i32)) -> i64 {
 }
 
 impl Deinterlacer {
+    /// Drop the graph (a seek). The next picture builds a new one.
+    pub fn reset(&mut self) {
+        self.graph = None;
+        self.recent.clear();
+    }
+
     /// `enabled` false passes every frame through (debug escape hatch).
     pub fn new(enabled: bool) -> Self {
         Self {
