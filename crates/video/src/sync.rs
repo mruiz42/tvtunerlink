@@ -324,7 +324,8 @@ impl AudioClock {
         self.latency_us.load(Ordering::Relaxed) + self.offset_us.load(Ordering::Relaxed)
     }
 
-    /// How long a publish stays valid for interpolation (about two device callbacks).
+    /// How long a publish stays valid for interpolation. Must cover a late device
+    /// callback; too short freezes the picture then snaps when audio publishes again.
     pub fn set_period(&self, d: Duration) {
         self.period_us
             .store(d.as_micros() as i64, Ordering::Relaxed);
@@ -334,7 +335,7 @@ impl AudioClock {
     pub fn now(&self, now: Instant) -> Option<i64> {
         let (pts, at) = (*self.point.lock().unwrap_or_else(|e| e.into_inner()))?;
         let period = match self.period_us.load(Ordering::Relaxed) {
-            0 => 50_000,
+            0 => 250_000,
             p => p,
         };
         let since = (now.saturating_duration_since(at).as_micros() as i64).min(period);
@@ -405,13 +406,43 @@ impl AudioOut {
     }
 
     /// Device side: fill `out` and publish the clock. Silence while filling.
+    ///
+    /// After playback has started, a brief underrun keeps the last clock freewheeling
+    /// instead of publishing `None` (which froze the picture, then snapped forward when
+    /// sound returned — felt like slowing down and catching up). New audio is skipped up
+    /// to the freewheel point so the timeline does not jump backward either.
     pub fn pull(&self, out: &mut [f32], now: Instant) {
-        let resume = match self.resume_pts.load(Ordering::Relaxed) {
+        let explicit = match self.resume_pts.load(Ordering::Relaxed) {
             i64::MIN => None,
             p => Some(p),
         };
-        let pts = self.ring().pull_from(out, resume);
-        self.clock.publish(pts, now);
+        let (pts, had_played) = {
+            let mut ring = self.ring();
+            // Align a mid-stream reprime to the freewheeling clock (Presenter only sets
+            // resume_pts while Bridging; we stay in Audio mode on soft underruns).
+            let resume = explicit.or_else(|| {
+                if ring.filling && ring.had_played {
+                    self.clock
+                        .now(now)
+                        .map(|heard| heard + self.clock.delay_us())
+                } else {
+                    None
+                }
+            });
+            let pts = ring.pull_from(out, resume);
+            (pts, ring.had_played)
+        };
+        match pts {
+            Some(p) => self.clock.publish(Some(p), now),
+            None if had_played => {
+                // Refresh an extrapolated publish so the freewheel period does not expire
+                // mid-gap.
+                if let Some(heard) = self.clock.now(now) {
+                    self.clock.publish(Some(heard + self.clock.delay_us()), now);
+                }
+            }
+            None => self.clock.publish(None, now),
+        }
     }
 
     pub fn rate(&self) -> u32 {
@@ -911,10 +942,36 @@ mod tests {
         c.publish(Some(10_000_000), t);
         assert_eq!(c.now(t), Some(9_950_000));
         assert_eq!(c.now(t + Duration::from_millis(20)), Some(9_970_000));
-        // Not beyond one period without a new publish (a stalled device).
-        assert_eq!(c.now(t + Duration::from_secs(1)), Some(10_000_000));
+        // Freewheels up to the default period (250 ms), then holds.
+        assert_eq!(c.now(t + Duration::from_millis(250)), Some(10_200_000));
+        assert_eq!(c.now(t + Duration::from_secs(1)), Some(10_200_000));
         c.set_offset_ms(100);
         assert_eq!(c.now(t), Some(9_850_000));
+    }
+
+    #[test]
+    fn a_mid_stream_underrun_keeps_the_clock_freewheeling() {
+        let out = AudioOut::new();
+        out.clock.set_latency(Duration::ZERO);
+        out.clock.set_period(Duration::from_millis(500));
+        out.push(&pcm(1_000_000, 400, 0.1));
+        let mut buf = vec![0.0; 960];
+        let t = Instant::now();
+        out.pull(&mut buf, t);
+        assert!(out.playing());
+        // Drain until the ring underruns.
+        for i in 0..50 {
+            out.pull(&mut buf, t + Duration::from_millis(10 * (i + 1)));
+        }
+        assert!(!out.playing());
+        let during = out.clock.now(t + Duration::from_millis(600));
+        assert!(during.is_some(), "clock must not clear on underrun");
+        // Still advancing (freewheel refresh), not stuck at the underrun instant.
+        let later = out.clock.now(t + Duration::from_millis(700));
+        assert!(
+            later.is_some_and(|p| p > during.unwrap()),
+            "{during:?} -> {later:?}"
+        );
     }
 
     #[test]

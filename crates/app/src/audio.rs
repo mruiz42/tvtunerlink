@@ -122,10 +122,14 @@ impl rodio::Source for Stream {
 
 /// Clock settings for a device buffer of `buffer`: the device callback takes a whole
 /// buffer of 10 ms pulls at once and the last one is heard about two buffers later (the
-/// one playing, then this one), minus that chunk; the clock interpolates over one buffer.
+/// one playing, then this one), minus that chunk.
+///
+/// `period` is how long the picture may freewheel after the last publish. It must be
+/// longer than a late device callback: a short period froze the clock then snapped
+/// forward (felt like slow-down then catch-up).
 pub fn clock_timing(buffer: Duration) -> (Duration, Duration) {
     let latency = (buffer * 2).saturating_sub(Duration::from_millis(10));
-    let period = buffer + Duration::from_millis(20);
+    let period = (buffer * 4).max(Duration::from_millis(250));
     (latency, period)
 }
 
@@ -187,7 +191,10 @@ mod tests {
     fn clock_timing_from_the_buffer() {
         let (lat, per) = clock_timing(Duration::from_millis(50));
         assert_eq!(lat, Duration::from_millis(90));
-        assert_eq!(per, Duration::from_millis(70));
+        assert_eq!(per, Duration::from_millis(250));
+        let (lat2, per2) = clock_timing(Duration::from_millis(100));
+        assert_eq!(lat2, Duration::from_millis(190));
+        assert_eq!(per2, Duration::from_millis(400));
     }
 
     #[test]
