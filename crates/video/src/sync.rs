@@ -5,12 +5,14 @@
 //! clock* (the PTS of the sound being heard now) reaches them.
 //!
 //! - [`AudioRing`]: decoded PCM tagged with PTS, between the decoder and the device. It
-//!   starts playing at 200 ms buffered and keeps the level near 200 ms by dropping or
-//!   repeating one sample frame in a thousand (0.1 %, inaudible) when outside ±100 ms,
-//!   which absorbs the broadcaster/sound-card clock drift. The level used for that is
-//!   averaged over about 8 s: live tuners deliver audio in bursts (measured on the FLEX
-//!   DUO: a ~150 ms sawtooth every ~4 s), and the instant level would make it chase them.
-//!   Over 1 s (only after a stall) it drops down to the target.
+//!   starts playing at [`AUDIO_TARGET`] buffered and keeps the level near that by dropping
+//!   or repeating one sample frame in a thousand (0.1 %, inaudible) when outside
+//!   ±[`AUDIO_BAND`], which absorbs the broadcaster/sound-card clock drift. The level
+//!   used for that is averaged over about 8 s: live tuners deliver audio in bursts
+//!   (measured on the FLEX DUO: a ~150 ms sawtooth every few seconds), and the instant
+//!   level would make it chase them. The target is tall enough that a trough of that
+//!   sawtooth does not empty the ring (a brief underrun would mute, bridge the picture,
+//!   then catch up). Over 1 s (only after a stall) it drops down to the target.
 //! - [`AudioOut`]: the ring plus the [`AudioClock`] the output callback publishes, shared
 //!   by the player (pushes) and the audio device (pulls).
 //! - [`FramePicker`]: of the decoded frames, the one to show for a clock value; late
@@ -28,9 +30,16 @@ use std::time::{Duration, Instant};
 use crate::{Frame, Pcm};
 
 /// Buffered audio before playback starts, and the level drift control aims for.
-pub const AUDIO_TARGET: Duration = Duration::from_millis(200);
+///
+/// Sized above the HDHomeRun audio burst sawtooth (~150 ms every few seconds): a 200 ms
+/// target left troughs close enough to empty the ring that the picture briefly bridged
+/// and then skipped to catch up.
+pub const AUDIO_TARGET: Duration = Duration::from_millis(400);
 /// Drift control acts only outside target ± this.
-pub const AUDIO_BAND: Duration = Duration::from_millis(100);
+pub const AUDIO_BAND: Duration = Duration::from_millis(150);
+/// After a mid-stream underrun, resume once this much is buffered (a shorter hitch than
+/// waiting for a full cold-start fill).
+const REPRIME: Duration = Duration::from_millis(150);
 /// More than this buffered means we fell behind (a stall): drop back to the target.
 pub const AUDIO_CAP: Duration = Duration::from_secs(1);
 /// For this long after playback starts, audio above target + band is trimmed to that at
@@ -71,6 +80,9 @@ pub struct AudioRing {
     next_pts: Option<i64>,
     /// Sample frames played since playback (re)started.
     played: u64,
+    /// True after the ring has left the filling state at least once (mid-stream underruns
+    /// reprime faster than a cold start).
+    had_played: bool,
     /// The resume skip was done for this refill (it happens once: the bridge clock moves
     /// on in real time, and skipping on every pull could keep the ring from ever filling).
     resume_done: bool,
@@ -97,6 +109,7 @@ impl AudioRing {
             since_fix: 0,
             next_pts: None,
             played: 0,
+            had_played: false,
             resume_done: false,
             avg_frames: 0.0,
             dropped: 0,
@@ -213,14 +226,17 @@ impl AudioRing {
                 }
             }
         }
-        // Resuming behind a bridge, start sooner: the picture is already running.
-        let start = if resume_pts.is_some() {
-            AUDIO_TARGET - AUDIO_BAND
+        // Cold start waits for the full target. A bridge resume or a mid-stream underrun
+        // primes sooner so the hitch stays short; drift control then rebuilds toward the
+        // target.
+        let start = if self.had_played || resume_pts.is_some() {
+            REPRIME
         } else {
             AUDIO_TARGET
         };
         if self.filling && self.rate > 0 && self.frames >= self.frames_for(start) {
             self.filling = false;
+            self.had_played = true;
             self.since_fix = 0;
             self.played = 0;
             self.resume_done = false;
@@ -722,11 +738,11 @@ mod tests {
     #[test]
     fn ring_fills_to_the_target_then_plays_with_timestamps() {
         let mut r = AudioRing::new();
-        r.push(&pcm(1_000_000, 100, 0.5));
+        r.push(&pcm(1_000_000, 200, 0.5));
         let mut out = vec![1.0; 960];
         assert_eq!(r.pull(&mut out), None);
         assert!(out.iter().all(|&s| s == 0.0));
-        r.push(&pcm(1_100_000, 150, 0.5));
+        r.push(&pcm(1_200_000, 250, 0.5));
         assert_eq!(r.pull(&mut out), Some(1_000_000));
         assert!(out.iter().all(|&s| s == 0.5));
         // 480 frames = 10 ms later.
@@ -736,11 +752,11 @@ mod tests {
     #[test]
     fn a_backlog_right_after_the_start_is_trimmed_to_the_target() {
         let mut r = AudioRing::new();
-        r.push(&pcm(0, 210, 0.1));
+        r.push(&pcm(0, 410, 0.1));
         let mut out = vec![0.0; 960];
         assert_eq!(r.pull(&mut out), Some(0));
         // The probe's backlog lands just after the start: cut to target + band at once.
-        r.push(&pcm(210_000, 300, 0.1));
+        r.push(&pcm(410_000, 400, 0.1));
         let lvl = r.level();
         let high = AUDIO_TARGET + AUDIO_BAND;
         assert!(
@@ -750,11 +766,11 @@ mod tests {
         // Later (after the startup window), the same excess is left to drift control.
         let mut later = AudioRing::new();
         let mut out = vec![0.0; 960];
-        for i in 0..300 {
+        for i in 0..500 {
             later.push(&pcm(i * 10_000, 10, 0.1));
             later.pull(&mut out);
         }
-        later.push(&pcm(3_000_000, 250, 0.1));
+        later.push(&pcm(5_000_000, 400, 0.1));
         assert!(later.level() > high, "{:?}", later.level());
     }
 
@@ -771,12 +787,28 @@ mod tests {
         let mut late = AudioRing::new();
         late.push(&pcm(1_000_000, 400, 0.1));
         assert_eq!(late.pull_from(&mut out, Some(2_000_000)), Some(1_000_000));
-        // Resuming starts at target − band; less than that after the skip: keep filling.
+        // After the resume skip, less than REPRIME left: keep filling.
         let mut thin = AudioRing::new();
         thin.push(&pcm(1_000_000, 180, 0.1));
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), None);
-        thin.push(&pcm(1_180_000, 30, 0.1));
+        thin.push(&pcm(1_180_000, 80, 0.1));
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), Some(1_100_000));
+    }
+
+    #[test]
+    fn a_mid_stream_underrun_reprimes_sooner_than_a_cold_start() {
+        let mut r = AudioRing::new();
+        let mut out = vec![0.0; 960];
+        r.push(&pcm(0, 400, 0.1));
+        assert!(r.pull(&mut out).is_some());
+        // Drain everything: the ring goes back to filling.
+        while r.playing() {
+            r.pull(&mut out);
+        }
+        assert!(!r.playing());
+        // Less than a cold-start fill, but enough to reprime.
+        r.push(&pcm(5_000_000, 150, 0.1));
+        assert_eq!(r.pull(&mut out), Some(5_000_000));
     }
 
     /// B1: the new track's audio is 150–450 ms behind the bridge clock, which keeps
@@ -932,7 +964,7 @@ mod tests {
         let audio = AudioOut::new();
         let t = Instant::now();
         let mut p = Presenter::new();
-        audio.push(&pcm(1_000_000, 300, 0.1));
+        audio.push(&pcm(1_000_000, 450, 0.1));
         let mut out = vec![0.0; 960];
         audio.pull(&mut out, t);
         for i in 0..4 {
