@@ -59,6 +59,9 @@ pub struct RingOpts {
     pub cap: Duration,
     pub min_free: u64,
     pub free: FreeSpace,
+    /// How long the live edge may sit still before the reader reports the tuner gone.
+    /// Restarted whenever a byte arrives. Not "this long after the first catch-up".
+    pub stall: Duration,
 }
 
 impl RingOpts {
@@ -69,6 +72,7 @@ impl RingOpts {
             cap: CAP,
             min_free: MIN_FREE,
             free: Arc::new(disk_free),
+            stall: READ_STALL,
         }
     }
 
@@ -79,6 +83,7 @@ impl RingOpts {
             cap,
             min_free: 0,
             free: Arc::new(|_| Some(u64::MAX)),
+            stall: READ_STALL,
         }
     }
 }
@@ -94,6 +99,7 @@ struct Inner {
     max_segs: usize,
     min_free: u64,
     free: FreeSpace,
+    stall: Duration,
     segs: VecDeque<Seg>,
     cur: Option<File>,
     cur_opened: Option<Instant>,
@@ -151,6 +157,7 @@ impl SharedRing {
             max_segs,
             min_free: opts.min_free,
             free: opts.free,
+            stall: opts.stall,
             segs: VecDeque::new(),
             cur: None,
             cur_opened: None,
@@ -305,6 +312,7 @@ impl SharedRing {
             owner: Arc::clone(&self.owner),
             cancel,
             epoch: g.reader_gen,
+            stall: g.stall,
             from_oldest: g.segs.is_empty(),
             current: None,
             file: None,
@@ -369,9 +377,9 @@ impl Inner {
     }
 
     fn start_segment(&mut self, now: Instant) -> io::Result<()> {
-        if let Some(f) = self.cur.take() {
-            let _ = f.sync_all();
-        }
+        // Drop the previous file. write() already handed those bytes to the kernel, so
+        // a reader following the tail can see them without an fsync on this lock.
+        self.cur.take();
         let id = self.next_id;
         self.next_id += 1;
         let path = self.dir.join(format!("{id:06}.ts"));
@@ -391,6 +399,7 @@ pub struct RingReader {
     owner: Arc<Owner>,
     cancel: Arc<AtomicBool>,
     epoch: u64,
+    stall: Duration,
     from_oldest: bool,
     current: Option<u64>,
     file: Option<File>,
@@ -483,7 +492,13 @@ impl Read for RingReader {
 
             match self.file.as_mut().expect("file").read(buf) {
                 Ok(0) => {}
-                other => return other,
+                Ok(n) => {
+                    // Bytes arrived. The stall timer is "silence so far", not
+                    // "time since we first caught the live edge".
+                    self.idle = None;
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
             }
             // End of this file. A later segment, a closed ring, or the tail still growing.
             let pos = self
@@ -506,6 +521,7 @@ impl Read for RingReader {
             };
             if edge.later {
                 self.file = None;
+                self.idle = None;
                 continue;
             }
             if edge.closed {
@@ -516,7 +532,7 @@ impl Read for RingReader {
                 self.idle = None;
             } else {
                 let started = *self.idle.get_or_insert_with(Instant::now);
-                if started.elapsed() >= READ_STALL {
+                if started.elapsed() >= self.stall {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "no data from the tuner",
@@ -714,6 +730,7 @@ mod tests {
             cap: Duration::from_secs(60),
             min_free: 1_000,
             free: Arc::new(|_| Some(0)),
+            stall: READ_STALL,
         };
         let ring = SharedRing::open(scratch(), opts).unwrap();
         assert_eq!(
@@ -742,6 +759,63 @@ mod tests {
         assert!(ring.jump_live());
         assert!(ring.status().at_live);
         assert!(!ring.jump_live());
+    }
+
+    #[test]
+    fn catching_the_live_edge_keeps_delivering_past_the_stall() {
+        // The reader catches the writer between chunks. That used to start the stall
+        // timer once and leave it running, so a healthy stream died after one stall.
+        let opts = RingOpts {
+            segment: Duration::from_secs(60),
+            cap: Duration::from_secs(120),
+            min_free: 0,
+            free: Arc::new(|_| Some(u64::MAX)),
+            stall: Duration::from_millis(300),
+        };
+        let ring = SharedRing::open(scratch(), opts).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reading = ring.clone();
+        let cancel2 = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            let mut reader = reading.reader(cancel2);
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(out)
+        });
+        let mut expected = Vec::new();
+        for i in 0..20u8 {
+            expected.push(i);
+            ring.write(&[i], Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        ring.close();
+        assert_eq!(worker.join().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_silent_live_edge_times_out() {
+        let opts = RingOpts {
+            segment: Duration::from_secs(60),
+            cap: Duration::from_secs(120),
+            min_free: 0,
+            free: Arc::new(|_| Some(u64::MAX)),
+            stall: Duration::from_millis(200),
+        };
+        let ring = SharedRing::open(scratch(), opts).unwrap();
+        ring.write(b"A", Instant::now()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = ring.reader(cancel);
+        let mut buf = [0u8; 8];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

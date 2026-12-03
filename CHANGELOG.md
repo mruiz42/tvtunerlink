@@ -8,7 +8,7 @@ Rewind, recording, and a program guide. The app still has to be open for a recor
   pieces, on disk. Space pauses (the buffer keeps filling until it's full, then it
   stops and says so). Left/Right jump about 10 seconds. Live jumps back to the tail.
   The buffer is deleted when you change channel or stop, and it won't grow if the disk
-  would drop under 1 GB free.
+  would drop under 1 GB free. Catching up to live does not drop the stream.
 - **Recording**: record the channel you're watching (one capture), or another channel
   when a tuner is free. A recording never takes the tuner away from a channel you just
   started. Starts 30 seconds early and ends 2 minutes late. The file is
