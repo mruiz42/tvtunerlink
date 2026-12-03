@@ -7,3 +7,4 @@
 *.ppm
 shot*.json
 .DS_Store
+/.ffmpeg-work
