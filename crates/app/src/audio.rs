@@ -196,7 +196,7 @@ mod tests {
         out.push(&video::Pcm {
             rate: 48_000,
             channels: 2,
-            samples: vec![0.5; 48 * 250 * 2],
+            samples: vec![0.5; 48 * 450 * 2], // above AUDIO_TARGET so the ring starts playing
             pts_us: Some(0),
         });
         let shared = Arc::new(Shared {

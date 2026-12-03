@@ -204,7 +204,7 @@ impl Player {
     }
 
     /// Switch the audio track (index into the `Opened`/`Tracks` list). Video continues;
-    /// the audio ring is flushed and refills (~200 ms of silence).
+    /// the audio ring is flushed and refills (a short reprime of silence).
     pub fn set_track(&self, track: usize) {
         self.track_req.store(track, Ordering::Relaxed);
     }
