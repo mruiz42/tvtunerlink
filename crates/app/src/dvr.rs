@@ -114,16 +114,14 @@ impl Dvr {
             .map(|p| p.title.as_str())
     }
 
-    pub fn on_now<'a>(&'a self, guide_number: &str) -> Option<&'a Program> {
-        self.guide.on_now(guide_number, unix_now())
-    }
-
-    /// The programme that starts at or after `after` (the one following the current show).
-    pub fn next_after<'a>(&'a self, guide_number: &str, after: i64) -> Option<&'a Program> {
-        self.guide
-            .for_number(guide_number)
-            .into_iter()
-            .find(|p| p.start >= after)
+    /// Programmes overlapping `[start, end)` for one channel.
+    pub fn programs_between<'a>(
+        &'a self,
+        guide_number: &str,
+        start: i64,
+        end: i64,
+    ) -> Vec<&'a Program> {
+        self.guide.covering(guide_number, start, end)
     }
 
     /// A slot for this guide number is capturing right now.
@@ -514,6 +512,7 @@ pub fn record_stream(
 }
 
 /// How far `now` is through a programme, 0–1. A zero-length slot stays at 0.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn program_progress(start: i64, stop: i64, now: i64) -> f32 {
     let span = (stop - start).max(1) as f32;
     ((now - start) as f32 / span).clamp(0.0, 1.0)

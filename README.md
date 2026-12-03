@@ -8,15 +8,18 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > Inc., used here only to describe compatibility.
 
 ## Features (0.3)
-- **Controls** under the picture are icons, with a pill that says **Live** or how far
-  behind you are (`Behind 1:05`). Pause, ±10 seconds, Live, record, channel up/down,
-  back, mute, full screen, and settings are on that bar. The audio track menu and
-  volume slider stay.
-- **What's on** sits above the bar: the current program, its times, how far through it
-  you are, and what's next. It collapses, and that choice is remembered.
-- **Guide** sits next to Favorites. It widens the channel list and shows what's on
-  now and what's next for every channel, with a mark to schedule either one.
-  Finished recordings play from the list at the bottom of that list.
+- **Controls** under the picture are icons. Full screen is on the left, then stop,
+  pause, ±10 seconds, Live, record, channel up and down, and back. Mute, the volume
+  slider, and the audio track menu sit on the right. Settings is a gear in the top
+  right; About and Change tuner are inside it.
+- **Timeshift** is the track in the middle of that bar. The right edge is live and a
+  playhead shows where playback is, so the gap is how far behind you are (hover says
+  **Live** or **Behind 1:05**). Click or drag to rewind within the buffer; it lands
+  on a keyframe. A recording file says Playing or Paused and does not seek.
+- **Guide** sits next to Favorites. It widens the channel list into a time grid, from
+  half an hour ago through the next two hours, with a line at the current time.
+  Right-click a program to record it once or every week. Finished recordings play
+  from the list at the bottom.
 - **While recording**: the channel row (and the record icon, when that channel is on
   screen) shows a red dot. Closing the window asks before it stops the capture and
   keeps the file saved so far.

@@ -2,19 +2,24 @@
 
 ## 0.3.0 (Unreleased)
 
-The picture controls, a now-playing strip, and a guide in the channel list. Recordings
-that are already running ask before the window closes.
+The picture controls, a timeshift track, and a time-grid guide in the channel list.
+Recordings that are already running ask before the window closes.
 
-- **Controls**: the bar under the picture is icon buttons (36×36) with the old words
-  as hover text. The keys are unchanged. A pill shows **Live** (green) or **Behind
-  1:05** (amber) while a live buffer is playing. Paused, buffer full, and disk almost
-  full stay on that pill. The Live button still jumps to the newest bytes.
-- **What's on**: a strip above the bar shows the current program, its clock times, a
-  bar through the show, and the next title. A chevron collapses it; that choice is
-  remembered. With no listing it says the guide has nothing for this channel.
-- **Guide**: next to Favorites. It widens the channel list and shows what's on now
-  and what's next. The mark on a program schedules it. Finished recordings still
-  play from the list at the bottom.
+- **Controls**: one row of icon buttons (36×36) with the old words as hover text. The
+  keys are unchanged. Full screen is at the left. Mute, a fixed-width volume slider,
+  and the audio menu are at the right. Settings is a small gear at the top right.
+  About and Change tuner moved into Settings.
+- **Timeshift**: the track between those groups is the rewind buffer, not the TV
+  show. The right edge is live. A playhead marks playback, and the gap is how far
+  behind you are. Hover says **Live** or **Behind 1:05**. Paused, buffer full, and
+  disk almost full stay as text on the track. Click, or drag and release, seeks to
+  that point and snaps to the preceding keyframe. A recording file says Playing or
+  Paused and does not seek.
+- **Guide**: next to Favorites. It widens the channel list into a grid of program
+  blocks, from 30 minutes ago through the next two hours. A ruler marks the half
+  hours and a line marks now. Click a block or the channel name to select;
+  double-click plays. Right-click a block to record it once or every week. Finished
+  recordings still play from the list at the bottom.
 - **Recording**: a red dot sits on the channel being recorded, in the list and on the
   record icon while that channel is on screen. Closing the window during a recording
   asks first. Quitting stops the capture, syncs the partial file, and marks the slot

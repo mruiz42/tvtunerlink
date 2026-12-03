@@ -29,8 +29,6 @@ pub enum Icon {
     Fullscreen,
     ExitFullscreen,
     Settings,
-    ChevronUp,
-    ChevronDown,
 }
 
 /// A 36×36 button. `enabled` false still shows the glyph, dimmed, and ignores clicks.
@@ -41,8 +39,20 @@ pub fn button(
     icon: Icon,
     color: Option<Color32>,
 ) -> egui::Response {
+    button_sized(ui, HIT, enabled, tip, icon, color)
+}
+
+/// Same as [`button`], at a chosen square size. The top-bar gear is smaller than the bar.
+pub fn button_sized(
+    ui: &mut egui::Ui,
+    size: f32,
+    enabled: bool,
+    tip: &str,
+    icon: Icon,
+    color: Option<Color32>,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        vec2(HIT, HIT),
+        vec2(size, size),
         if enabled {
             Sense::click()
         } else {
@@ -66,7 +76,7 @@ pub fn button(
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, color: Color32, icon: Icon) {
-    let r = rect.shrink(9.0);
+    let r = rect.shrink(rect.width() * 0.25);
     match icon {
         Icon::Stop => {
             painter.rect_filled(r.shrink(2.0), CornerRadius::same(1), color);
@@ -113,8 +123,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, color: Color32, icon: Ico
         Icon::Fullscreen => corners(painter, r, color, false),
         Icon::ExitFullscreen => corners(painter, r, color, true),
         Icon::Settings => gear(painter, r, color),
-        Icon::ChevronUp => chevron(painter, r.shrink(1.0), color, false),
-        Icon::ChevronDown => chevron(painter, r.shrink(1.0), color, true),
     }
 }
 
