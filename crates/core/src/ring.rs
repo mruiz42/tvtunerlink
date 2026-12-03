@@ -7,8 +7,9 @@
 //! bytes in place with nothing reporting it.
 //!
 //! The reader follows the writer but stays [`LIVE_SLACK`] behind the newest bytes, so
-//! a tuner burst is absorbed by the file instead of the audio ring. Seeks use an index
-//! of random-access packets (PTS and file offset) and land on the preceding keyframe.
+//! a tuner burst is absorbed by the file instead of the audio ring. A seek steps on
+//! the ingest timeline and lands on the preceding video keyframe, which can sit in
+//! the middle of a file.
 //! While paused, nothing is deleted: if the window hits the cap, ingest stops and
 //! [`RingStatus::full`] is set. Below 1 GB free, the buffer also refuses to grow.
 
@@ -126,6 +127,15 @@ struct Seg {
     len: u64,
 }
 
+/// Which elementary stream the video PID turned out to be. MPEG-2 slice start
+/// codes overlap H.264 NAL types, so a stream is one or the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EsKind {
+    Unknown,
+    Mpeg2,
+    H264,
+}
+
 /// A random-access packet. Seeks land on one of these, not on a file boundary.
 #[derive(Clone, Copy)]
 struct Access {
@@ -172,8 +182,15 @@ struct Inner {
     closed: bool,
     keys: VecDeque<Access>,
     stamps: VecDeque<Stamp>,
-    /// Last PTS seen, so a random-access flag can borrow it.
-    last_pts_us: Option<i64>,
+    /// Video PID, learned from a PES stream id `0xE0`–`0xEF`.
+    video_pid: Option<u16>,
+    es_kind: EsKind,
+    /// Last video PTS. A keyframe borrows this, not an audio PTS.
+    last_video_pts_us: Option<i64>,
+    /// Tail of the video elementary stream so a start code can span packets.
+    video_tail: Vec<u8>,
+    /// Session offset of the packet that produced `video_tail`.
+    video_tail_session: u64,
     /// Bytes of a TS packet split across writes. `scan_at` is the session offset of `scan[0]`.
     scan: Vec<u8>,
     scan_at: u64,
@@ -241,7 +258,11 @@ impl SharedRing {
             closed: false,
             keys: VecDeque::new(),
             stamps: VecDeque::new(),
-            last_pts_us: None,
+            video_pid: None,
+            es_kind: EsKind::Unknown,
+            last_video_pts_us: None,
+            video_tail: Vec::new(),
+            video_tail_session: 0,
             scan: Vec::new(),
             scan_at: 0,
             free_at: None,
@@ -314,10 +335,11 @@ impl SharedRing {
         Arc::clone(&self.owner.paused_flag)
     }
 
-    /// Move the playhead by `delta` steps of [`SEGMENT`].
+    /// Move the playhead by `delta` steps of [`SEGMENT`] from where playback is now.
     ///
-    /// `Some(offset)` is the session offset the running player should seek to (a
-    /// keyframe when the index has one). `None` when the position does not change.
+    /// The step is on the ingest timeline, then snapped to a video keyframe when one
+    /// exists. That keyframe can sit in the middle of a file. `None` when the position
+    /// does not change.
     pub fn seek_by(&self, delta: i32) -> Option<u64> {
         if delta == 0 {
             return None;
@@ -326,12 +348,9 @@ impl SharedRing {
         if g.segs.is_empty() {
             return None;
         }
-        let target = if g.keys.is_empty() {
-            g.segment_step(delta)
-        } else {
-            g.key_step(delta)
-        }?;
-        if g.origin == Origin::Cursor && target == g.cursor_off {
+        let from = g.playhead_session();
+        let target = g.time_step(from, delta)?;
+        if target == from {
             return None;
         }
         g.land(target);
@@ -367,6 +386,8 @@ impl SharedRing {
             g.cursor = tail;
         }
         g.cursor_off = g.readable_end(Instant::now());
+        // The next ±10 s is from live, not from the rewind spot we just left.
+        g.reading_session = g.cursor_off;
         self.owner.cv.notify_all();
         restart
     }
@@ -374,16 +395,7 @@ impl SharedRing {
     pub fn status(&self) -> RingStatus {
         let g = self.lock();
         let tail = g.segs.back().map(|s| s.id);
-        let cur = if g.pinned {
-            g.cursor
-        } else {
-            g.reading.unwrap_or(g.cursor)
-        };
-        let behind_n = match (tail, g.segs.iter().position(|s| s.id == cur)) {
-            (Some(_), Some(ci)) => g.segs.len().saturating_sub(ci + 1),
-            _ => 0,
-        };
-        let behind = g.behind(behind_n);
+        let behind = g.behind();
         RingStatus {
             paused: g.paused,
             pinned: g.pinned,
@@ -601,6 +613,7 @@ impl Inner {
         if pkt.len() < 4 || pkt[0] != 0x47 {
             return;
         }
+        let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
         let pusi = pkt[1] & 0x40 != 0;
         let afc = (pkt[3] >> 4) & 0b11;
         let mut off = 4usize;
@@ -618,33 +631,145 @@ impl Inner {
             }
             off = 5 + afl;
         }
-        if (afc == 1 || afc == 3)
-            && pusi
-            && let Some(pts) = pes_pts(&pkt[off..])
-        {
-            self.last_pts_us = Some(pts_to_us(pts));
+        if afc == 1 || afc == 3 {
+            let payload = &pkt[off..];
+            if pusi {
+                if let Some((sid, pts, es)) = pes_es(payload)
+                    && (0xE0..=0xEF).contains(&sid)
+                {
+                    if self.video_pid.is_none() {
+                        self.video_pid = Some(pid);
+                    }
+                    if self.video_pid == Some(pid) {
+                        if let Some(pts) = pts {
+                            self.last_video_pts_us = Some(pts_to_us(pts));
+                        }
+                        self.feed_video(es, session);
+                    }
+                }
+            } else if self.video_pid == Some(pid) {
+                self.feed_video(payload, session);
+            }
         }
-        if !random {
+        // The random-access bit is one signal. The elementary stream is the other,
+        // and `feed_video` already recorded it. Either way the PTS is the video one.
+        if random && self.video_pid == Some(pid) {
+            self.push_key(session);
+        }
+    }
+
+    /// Scan video elementary stream for an MPEG-2 I-picture or an H.264 IDR.
+    fn feed_video(&mut self, es: &[u8], packet_session: u64) {
+        if es.is_empty() && self.video_tail.is_empty() {
             return;
         }
-        let Some(pts_us) = self.last_pts_us else {
+        let mut buf = std::mem::take(&mut self.video_tail);
+        let tail_len = buf.len();
+        let tail_session = self.video_tail_session;
+        buf.extend_from_slice(es);
+        let mut i = 0;
+        while i + 3 < buf.len() {
+            if buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1 {
+                i += 1;
+                continue;
+            }
+            let marker = buf[i + 3];
+            let session = if i < tail_len {
+                tail_session
+            } else {
+                packet_session
+            };
+            if marker == 0x00 && self.es_kind != EsKind::H264 {
+                // MPEG-2 picture header: need the coding type two bytes later.
+                if i + 5 >= buf.len() {
+                    break;
+                }
+                let coding = (buf[i + 5] >> 3) & 0x07;
+                if matches!(coding, 1..=3) {
+                    self.es_kind = EsKind::Mpeg2;
+                    if coding == 1 {
+                        self.push_key(session);
+                    }
+                }
+                i += 4;
+                continue;
+            }
+            if matches!(marker, 0xB3 | 0xB8) && self.es_kind != EsKind::H264 {
+                self.es_kind = EsKind::Mpeg2;
+                i += 4;
+                continue;
+            }
+            // H.264 IDR: forbidden bit clear, NAL type 5. Skipped once the stream
+            // is MPEG-2, whose slice start codes share those low bits.
+            if self.es_kind != EsKind::Mpeg2 && marker & 0x80 == 0 && marker & 0x1f == 5 {
+                self.es_kind = EsKind::H264;
+                self.push_key(session);
+            }
+            i += 3;
+        }
+        let keep_from = if i < buf.len() {
+            i
+        } else {
+            buf.len().saturating_sub(8)
+        };
+        self.video_tail_session = if keep_from < tail_len {
+            tail_session
+        } else {
+            packet_session
+        };
+        self.video_tail = buf[keep_from..].to_vec();
+    }
+
+    fn push_key(&mut self, session: u64) {
+        let Some(pts_us) = self.last_video_pts_us else {
             return;
         };
+        if self.keys.back().is_some_and(|k| k.session == session) {
+            return;
+        }
         if self.segs.iter().rev().any(|s| s.start <= session) {
             self.keys.push_back(Access { pts_us, session });
         }
     }
 
-    fn reference_session(&self) -> u64 {
-        if self.pinned || self.origin == Origin::Cursor {
-            self.cursor_off
-        } else if self.origin == Origin::Tail {
-            self.readable_end(Instant::now())
-        } else if self.reading.is_some() {
+    /// Where ±10 s is measured from. The reader's position once it has one, so a
+    /// later step follows playback instead of the previous landing spot.
+    fn playhead_session(&self) -> u64 {
+        if self.reading.is_some() {
             self.reading_session
+        } else if self.origin == Origin::Cursor || self.pinned {
+            self.cursor_off
         } else {
-            self.len
+            self.readable_end(Instant::now())
         }
+    }
+
+    /// When the byte at `session` was written. The live edge (`session == len`) is
+    /// the time of the last write.
+    fn arrived_at(&self, session: u64) -> Option<Instant> {
+        for s in &self.stamps {
+            if session < s.end {
+                return Some(s.at);
+            }
+        }
+        self.stamps.back().map(|s| s.at)
+    }
+
+    /// First byte of the write that contains `when`, or the live edge when `when`
+    /// is still in the future. Evicted bytes clamp to the oldest file.
+    fn session_at(&self, when: Instant) -> u64 {
+        let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
+        let mut prev = floor;
+        for s in &self.stamps {
+            if s.end <= floor {
+                continue;
+            }
+            if s.at >= when {
+                return prev;
+            }
+            prev = s.end;
+        }
+        prev.max(floor)
     }
 
     fn pts_at(&self, session: u64) -> Option<i64> {
@@ -655,74 +780,61 @@ impl Inner {
             .map(|k| k.pts_us)
     }
 
-    fn behind(&self, steps: usize) -> Duration {
-        let cur = self.reference_session();
-        if let (Some(newest), Some(here)) = (self.pts_at(self.len), self.pts_at(cur))
+    fn behind(&self) -> Duration {
+        let cur = self.playhead_session();
+        let end = self.readable_end(Instant::now());
+        if let (Some(newest), Some(here)) = (self.pts_at(end), self.pts_at(cur))
             && newest > here
         {
             return Duration::from_micros((newest - here) as u64);
         }
-        self.segment * steps as u32
+        if let (Some(newest), Some(here)) = (self.arrived_at(end), self.arrived_at(cur))
+            && newest > here
+        {
+            return newest.saturating_duration_since(here);
+        }
+        Duration::ZERO
     }
 
-    /// Bookmark step, used until the first keyframe has been indexed.
-    fn segment_step(&mut self, delta: i32) -> Option<u64> {
-        // Live playback sits at the end of the tail file. The first step back lands
-        // on that file's start (the start of this 10 s) when we're already well into
-        // it; otherwise it would barely move, so step further.
-        if self.origin == Origin::Tail && delta < 0 {
-            let into = self
-                .opened_at
-                .map(|t| Instant::now().saturating_duration_since(t))
-                .unwrap_or(self.segment);
-            if into >= self.segment / 2 {
-                let seg = self.segs.back().copied()?;
-                return Some(seg.start);
-            }
-        }
-        let ids: Vec<u64> = self.segs.iter().map(|s| s.id).collect();
-        let cur = ids
-            .iter()
-            .position(|id| *id == self.cursor)
-            .unwrap_or(ids.len() - 1);
-        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
-        let id = ids[next];
-        let seg = self.segs.iter().find(|s| s.id == id).copied()?;
-        if self.origin == Origin::Cursor && seg.start == self.cursor_off {
-            return None;
-        }
-        Some(seg.start)
-    }
-
-    /// Nearest preceding keyframe about `delta` segment-lengths from the playhead.
-    fn key_step(&self, delta: i32) -> Option<u64> {
-        let from = self.reference_session();
-        let reference = self
-            .pts_at(from)
-            .or_else(|| self.keys.back().map(|k| k.pts_us))?;
-        let step = self.segment.as_micros() as i64 * i64::from(delta);
-        let target = reference.saturating_add(step);
+    /// `delta` segment-lengths before or after `from`, snapped to a keyframe.
+    fn time_step(&self, from: u64, delta: i32) -> Option<u64> {
+        let from_time = self.arrived_at(from)?;
+        let step = self.segment.saturating_mul(delta.unsigned_abs());
         let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
-        let key = if delta < 0 {
+        let byte = if delta < 0 {
+            match from_time.checked_sub(step) {
+                Some(when) => self.session_at(when),
+                None => floor,
+            }
+        } else {
+            let when = from_time.checked_add(step).unwrap_or(from_time);
+            self.session_at(when)
+        };
+        let byte = byte.max(floor);
+        Some(self.snap_keyframe(byte, delta))
+    }
+
+    /// Preceding keyframe for a step back, following keyframe for a step forward.
+    /// With no index, the timeline byte itself: the decoder waits for the next I-frame.
+    fn snap_keyframe(&self, byte: u64, delta: i32) -> u64 {
+        let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
+        if self.keys.is_empty() {
+            return byte;
+        }
+        if delta < 0 {
             self.keys
                 .iter()
                 .rev()
-                .find(|k| k.pts_us <= target && k.session >= floor)
+                .find(|k| k.session <= byte && k.session >= floor)
+                .map(|k| k.session)
+                .unwrap_or(byte)
         } else {
             self.keys
                 .iter()
-                .rev()
-                .find(|k| k.pts_us <= target && k.session > from && k.session >= floor)
-                .or_else(|| {
-                    self.keys
-                        .iter()
-                        .find(|k| k.pts_us >= target && k.session > from && k.session >= floor)
-                })
-        }?;
-        if key.session == from {
-            return None;
+                .find(|k| k.session >= byte && k.session >= floor)
+                .map(|k| k.session)
+                .unwrap_or(byte)
         }
-        Some(key.session)
     }
 
     fn land(&mut self, session: u64) {
@@ -750,6 +862,24 @@ fn seg_path(dir: &Path, id: u64) -> PathBuf {
 
 fn pts_to_us(pts90: i64) -> i64 {
     pts90.saturating_mul(1_000_000) / 90_000
+}
+
+/// PES stream id, PTS in 90 kHz ticks, and the elementary stream that follows the header.
+fn pes_es(payload: &[u8]) -> Option<(u8, Option<i64>, &[u8])> {
+    if payload.len() < 6 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+        return None;
+    }
+    let sid = payload[3];
+    // Video, audio, and private_stream_1 carry the optional PES header.
+    let has_ext = (0xC0..=0xEF).contains(&sid) || sid == 0xBD;
+    if !has_ext || payload.len() < 9 {
+        return Some((sid, None, &[]));
+    }
+    let es_off = 9 + payload[8] as usize;
+    if payload.len() < es_off {
+        return Some((sid, None, &[]));
+    }
+    Some((sid, pes_pts(payload), &payload[es_off..]))
 }
 
 /// PTS from a PES header, in 90 kHz ticks. `None` when this payload isn't a PES with a PTS.
@@ -1405,18 +1535,90 @@ mod tests {
         )
         .unwrap();
         let t0 = Instant::now();
-        // One segment: the files are the cap, the index is what the seek uses.
         ring.write(&ts_key(0, b'A'), t0).unwrap();
-        ring.write(&ts_key(10 * 90_000, b'B'), t0).unwrap();
-        ring.write(&ts_key(20 * 90_000, b'C'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_key(20 * 90_000, b'C'), t0 + Duration::from_secs(20))
+            .unwrap();
         let at = ring.seek_by(-1).expect("step back");
-        assert_eq!(at, 188, "the 10 s keyframe, not the start of the file");
+        assert_eq!(at, 188, "the keyframe from 10 s ago");
         ring.close();
         let cancel = Arc::new(AtomicBool::new(false));
         let got = read_all(&ring, &cancel);
         assert_eq!(got.len(), 188 * 2);
         assert_eq!(got[187], b'B');
         assert_eq!(got[188 + 187], b'C');
+    }
+
+    #[test]
+    fn ten_seconds_back_lands_inside_the_previous_file() {
+        // Playhead is 7 s into the second file. −10 s is the keyframe 3 s into the
+        // first file, not the first byte of that file.
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(3 * 90_000, b'B'), t0 + Duration::from_secs(3))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(7)).unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(17))
+            .unwrap();
+        let at = ring.seek_by(-1).expect("step back");
+        assert_eq!(at, 188, "three seconds into the previous file");
+    }
+
+    #[test]
+    fn an_iframe_without_the_random_access_bit_is_a_seek_point() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_fill(), t0).unwrap();
+        ring.write(&ts_iframe(8 * 90_000, b'I'), t0 + Duration::from_secs(8))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(20))
+            .unwrap();
+        let at = ring.seek_by(-1).expect("step back");
+        assert_eq!(at, 188, "the I-picture, not the later timeline byte");
+    }
+
+    #[test]
+    fn a_second_step_follows_where_playback_moved() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(120)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_key(20 * 90_000, b'C'), t0 + Duration::from_secs(20))
+            .unwrap();
+        // Far enough past the playhead that catching the 20 s key does not look like live.
+        ring.write(&vec![0x47u8; 80_000], t0 + Duration::from_secs(30))
+            .unwrap();
+        let first = ring.seek_by(-1).expect("first step");
+        assert_eq!(first, 188 * 2, "the 20 s keyframe");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = ring.reader(cancel);
+        let mut buf = [0u8; 188];
+        assert_eq!(reader.read(&mut buf).unwrap(), 188);
+        let second = ring.seek_by(-1).expect("second step");
+        assert_eq!(
+            second,
+            188 * 2,
+            "measured from where the reader moved, not the first landing"
+        );
     }
 
     #[test]
@@ -1450,6 +1652,30 @@ mod tests {
         pes[12] = (pts90 >> 7) as u8;
         pes[13] = (((pts90 as u8) << 1) & 0xfe) | 1;
         p[187] = marker;
+        p
+    }
+
+    /// MPEG-2 I-picture with a PTS and no random-access bit.
+    fn ts_iframe(pts90: i64, marker: u8) -> [u8; 188] {
+        let mut p = ts_key(pts90, marker);
+        p[5] = 0x00;
+        let es = &mut p[20..];
+        es[0] = 0x00;
+        es[1] = 0x00;
+        es[2] = 0x01;
+        es[3] = 0x00;
+        es[4] = 0x00;
+        es[5] = 0x08; // picture_coding_type 1
+        p
+    }
+
+    /// A null packet. Not a keyframe.
+    fn ts_fill() -> [u8; 188] {
+        let mut p = [0xffu8; 188];
+        p[0] = 0x47;
+        p[1] = 0x1f;
+        p[2] = 0xff;
+        p[3] = 0x10;
         p
     }
 }

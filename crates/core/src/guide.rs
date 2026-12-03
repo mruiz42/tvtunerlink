@@ -381,6 +381,23 @@ mod tests {
     }
 
     #[test]
+    fn https_is_not_an_unsecured_transport() {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+        let err = agent
+            .get("https://127.0.0.1:1/")
+            .call()
+            .expect_err("nothing is listening");
+        let msg = err.to_string();
+        assert!(
+            !msg.to_lowercase().contains("unsecured"),
+            "https was refused before TLS: {msg}"
+        );
+    }
+
+    #[test]
     fn device_auth_is_query_encoded() {
         let url = xmltv_url("a b/c");
         assert!(url.starts_with("https://api.hdhomerun.com/api/xmltv?DeviceAuth="));
