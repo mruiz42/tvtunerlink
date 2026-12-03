@@ -28,7 +28,7 @@ options=('!debug')  # release profile already strips symbols
 source=("$_pkgname::git+$url.git"
         "$_pkgname.desktop")
 sha256sums=('SKIP'
-            '6230361cf6a64af7ee3ce1f0db21d152054e02b0494feb5290bd357182c32429')
+            'eec6f3b2cde3f5d983db6c9e058abb9b4163315da3b89ae3f3993b8e6c4a5b00')
 
 pkgver() {
   cd "$_pkgname"
@@ -63,4 +63,5 @@ package() {
   install -Dm644 NOTICE.md "$pkgdir/usr/share/licenses/$pkgname/NOTICE.md"
   install -Dm644 -t "$pkgdir/usr/share/doc/$_pkgname" README.md CHANGELOG.md
   install -Dm644 "$srcdir/$_pkgname.desktop" "$pkgdir/usr/share/applications/$_pkgname.desktop"
+  install -Dm644 "assets/$_pkgname.png" "$pkgdir/usr/share/pixmaps/$_pkgname.png"
 }
