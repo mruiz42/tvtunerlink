@@ -101,6 +101,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     Ok(a)
 }
 
+/// Window / taskbar icon: 32×32 RGBA (see `assets/icon-32.rgba`), original for this project.
+fn app_icon() -> egui::IconData {
+    const RGBA: &[u8] = include_bytes!("../assets/icon-32.rgba");
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: 32,
+        height: 32,
+    }
+}
+
 fn main() -> Result<()> {
     logfile::init();
     let args = parse_args(std::env::args().skip(1))?;
@@ -115,7 +125,8 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("tvtunerlink")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_min_inner_size([640.0, 400.0])
+            .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
         multisampling: 0,
         depth_buffer: 0,
