@@ -51,10 +51,9 @@ Downloads are on the [releases page](https://github.com/mruiz42/tvtunerlink/rele
   Network** access the first time; allow it, or the app can't reach the tuner (System
   Settings → Privacy & Security → Local Network).
 - **Linux** (x86-64): unpack the `.tar.gz` and run `tvtunerlink` (its FFmpeg libraries are
-  in `lib/` beside it). Arch Linux: `tvtunerlink-bin` or `tvtunerlink-git` from the AUR
-  (publishing `tvtunerlink-bin` needs the repo secret `AUR_SSH_KEY`; the v0.1.0 AUR push
-  failed without it — see `packaging/aur/README.md`). Hardware decoding uses VA-API
-  (`intel-media-driver`, `libva-mesa-driver` or `libva-nvidia-driver`).
+  in `lib/` beside it). Arch Linux: `tvtunerlink-bin` or `tvtunerlink-git` from the AUR.
+  Hardware decoding uses VA-API (`intel-media-driver`, `libva-mesa-driver` or
+  `libva-nvidia-driver`).
 - **Windows** (x86-64): unzip and run `tvtunerlink.exe`. Windows builds are made by CI
   but **not yet tested on real hardware**; reports are welcome.
 
