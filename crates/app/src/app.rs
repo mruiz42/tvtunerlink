@@ -59,8 +59,8 @@ const GUIDE_BACK: i64 = 30 * 60;
 const GUIDE_AHEAD: i64 = 2 * 60 * 60;
 const GUIDE_STEP: i64 = 30 * 60;
 const GUIDE_NAME_W: f32 = 168.0;
-/// Reserved for mute, the volume slider, and the audio menu.
-const VOLUME_CLUSTER: f32 = 300.0;
+/// Reserved for mute, the volume slider, the audio menu, and full screen.
+const VOLUME_CLUSTER: f32 = 340.0;
 
 pub struct Screenshot {
     pub path: PathBuf,
@@ -506,18 +506,6 @@ impl App {
             .is_some_and(|n| self.dvr.is_recording(n));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let (fs_tip, fs_icon) = if self.fullscreen {
-                ("Exit full screen (F)", Icon::ExitFullscreen)
-            } else {
-                (
-                    "Full screen (F, or double-click the picture)",
-                    Icon::Fullscreen,
-                )
-            };
-            if icons::button(ui, true, fs_tip, fs_icon, None).clicked() {
-                let on = !self.fullscreen;
-                self.set_fullscreen(&ctx, on);
-            }
             if icons::button(ui, playing, "Stop (S)", Icon::Stop, None).clicked() {
                 self.playback.stop(now);
             }
@@ -639,6 +627,18 @@ impl App {
             });
             if let Some(i) = pick {
                 self.pick_track(i);
+            }
+            let (fs_tip, fs_icon) = if self.fullscreen {
+                ("Exit full screen (F)", Icon::ExitFullscreen)
+            } else {
+                (
+                    "Full screen (F, or double-click the picture)",
+                    Icon::Fullscreen,
+                )
+            };
+            if icons::button(ui, true, fs_tip, fs_icon, None).clicked() {
+                let on = !self.fullscreen;
+                self.set_fullscreen(&ctx, on);
             }
         });
     }

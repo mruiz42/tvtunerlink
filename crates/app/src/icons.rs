@@ -83,24 +83,8 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, color: Color32, icon: Ico
         }
         Icon::Pause => bars(painter, r, color, 2),
         Icon::Play => triangle(painter, r, color, true),
-        Icon::Back10 => {
-            bar_x(painter, r.left(), r, color);
-            triangle(
-                painter,
-                r.shrink2(vec2(4.0, 0.0)).translate(vec2(2.0, 0.0)),
-                color,
-                false,
-            );
-        }
-        Icon::Forward10 => {
-            bar_x(painter, r.right() - 2.2, r, color);
-            triangle(
-                painter,
-                r.shrink2(vec2(4.0, 0.0)).translate(vec2(-2.0, 0.0)),
-                color,
-                true,
-            );
-        }
+        Icon::Back10 => skip_marks(painter, r, color, false),
+        Icon::Forward10 => skip_marks(painter, r, color, true),
         Icon::Live => {
             let c = r.center();
             let radius = r.height() * 0.38;
@@ -139,12 +123,15 @@ fn bars(painter: &egui::Painter, r: Rect, color: Color32, n: i32) {
     }
 }
 
-fn bar_x(painter: &egui::Painter, x: f32, r: Rect, color: Color32) {
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + 2.2, r.bottom() - 1.0)),
-        CornerRadius::ZERO,
-        color,
-    );
+/// Two triangles, the rewind and fast-forward mark. A bar beside one triangle
+/// is previous and next track, which these buttons are not.
+fn skip_marks(painter: &egui::Painter, r: Rect, color: Color32, right: bool) {
+    let gap = 1.5;
+    let w = (r.width() - gap) / 2.0;
+    let first = Rect::from_min_max(r.left_top(), pos2(r.left() + w, r.bottom()));
+    let second = Rect::from_min_max(pos2(r.right() - w, r.top()), r.right_bottom());
+    triangle(painter, first, color, right);
+    triangle(painter, second, color, right);
 }
 
 fn triangle(painter: &egui::Painter, r: Rect, color: Color32, right: bool) {

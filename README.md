@@ -8,9 +8,9 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > Inc., used here only to describe compatibility.
 
 ## Features (0.3)
-- **Controls** under the picture are icons. Full screen is on the left, then stop,
-  pause, ±10 seconds, Live, record, channel up and down, and back. Mute, the volume
-  slider, and the audio track menu sit on the right. Settings is a gear in the top
+- **Controls** under the picture are icons. Stop, pause, ±10 seconds, Live, record,
+  channel up and down, and back sit on the left. Mute, the volume slider, the audio
+  track menu, and full screen sit on the right. Settings is a gear in the top
   right; About and Change tuner are inside it.
 - **Timeshift** is the track in the middle of that bar. The right edge is live and a
   playhead shows where playback is, so the gap is how far behind you are (hover says

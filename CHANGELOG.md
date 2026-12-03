@@ -6,8 +6,8 @@ The picture controls, a timeshift track, and a time-grid guide in the channel li
 Recordings that are already running ask before the window closes.
 
 - **Controls**: one row of icon buttons (36×36) with the old words as hover text. The
-  keys are unchanged. Full screen is at the left. Mute, a fixed-width volume slider,
-  and the audio menu are at the right. Settings is a small gear at the top right.
+  keys are unchanged. Mute, a fixed-width volume slider, the audio menu, and full
+  screen are at the right. Settings is a small gear at the top right.
   About and Change tuner moved into Settings.
 - **Timeshift**: the track between those groups is the rewind buffer, not the TV
   show. The right edge is live. A playhead marks playback, and the gap is how far
