@@ -11,17 +11,26 @@
 //! - While tuning, the last picture stays, dimmed, with "Tuning…"; the first decoded
 //!   picture shows at once, and clocked playback starts when the audio is ready.
 
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Rect, pos2, vec2};
 use eframe::egui_wgpu;
 
-use device::{CancelToken, Channel, Device, StreamOpts, TuneError, TunerStatus, TunerStream};
+use device::{
+    CancelToken, Channel, Device, RingOpts, SharedRing, StreamOpts, TuneError, TunerStatus,
+    TunerStream,
+};
+use video::player::ReadSeek;
 use video::{
     AudioOut, Codec, Frame, HwMode, Player, PlayerEvent, PlayerOpts, Presenter, StopReason, Track,
 };
+
+use crate::ingest::Ingest;
 
 use crate::audio::Audio;
 use crate::jobs::Job;
@@ -34,12 +43,21 @@ pub const DEBOUNCE: Duration = Duration::from_millis(400);
 const BANNER: Duration = Duration::from_secs(4);
 const VIDEO_ID: u64 = 0;
 
-/// One tuned channel.
+/// One tuned channel, or a recording playing from disk.
 struct Session {
     channel: Channel,
     token: CancelToken,
     opening: Option<Receiver<Result<TunerStream, TuneError>>>,
     player: Option<Player>,
+    /// Rewind buffer. None for a file, or when the disk couldn't take one.
+    ring: Option<SharedRing>,
+    /// The thread reading the tuner. Taken out when a recording keeps the socket.
+    ingest: Option<Ingest>,
+    /// The recording kept the tuner; don't cancel it from here.
+    handed_off: bool,
+    /// File playback: block the reader while paused, and end it on stop.
+    file_hold: Option<Arc<AtomicBool>>,
+    file_stop: Option<Arc<AtomicBool>>,
     codec: Option<Codec>,
     hw: Option<&'static str>,
     tracks: Vec<Track>,
@@ -48,19 +66,49 @@ struct Session {
 }
 
 impl Session {
-    /// Close the stream (frees the tuner now) and stop the player threads.
-    fn close(&mut self) {
-        self.token.cancel();
+    /// Stop the player first, then either hand the tuner to a recording or free it.
+    fn retire(&mut self, adopted: &mut Vec<Ingest>) {
         if let Some(p) = &self.player {
             p.stop();
+        }
+        if let Some(stop) = &self.file_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let keep = self.ingest.as_ref().is_some_and(|i| i.tee_active());
+        if keep && let Some(ing) = self.ingest.take() {
+            ing.file_only();
+            adopted.push(ing);
+            self.handed_off = true;
+        }
+        if !self.handed_off {
+            self.token.cancel();
         }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.close();
+        if let Some(stop) = &self.file_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if !self.handed_off {
+            self.token.cancel();
+        }
+        if let Some(p) = &self.player {
+            p.stop();
+        }
     }
+}
+
+/// Pause / seek state for the control bar.
+pub struct Transport {
+    pub paused: bool,
+    pub can_seek: bool,
+    pub at_live: bool,
+    pub behind: Duration,
+    pub full: bool,
+    pub disk_low: bool,
+    pub is_file: bool,
 }
 
 pub struct PlaybackOpts {
@@ -80,6 +128,8 @@ pub struct Playback {
     device: Option<Device>,
     tuners: Option<Job<Result<Vec<TunerStatus>, device::Error>>>,
     busy_with: Vec<String>,
+    /// Recordings that kept a tuner after the viewer left that channel.
+    adopted: Vec<Ingest>,
     /// The tuner said the channel is gone: the app should reload the lineup.
     reload_lineup: bool,
     pending: Option<(Channel, Instant)>,
@@ -110,6 +160,7 @@ impl Playback {
             device: None,
             tuners: None,
             busy_with: Vec::new(),
+            adopted: Vec::new(),
             reload_lineup: false,
             opts,
             video_rect: None,
@@ -164,17 +215,186 @@ impl Playback {
 
     pub fn stop(&mut self, now: Instant) {
         self.pending = None;
-        self.session = None; // Drop closes the socket first.
+        if let Some(mut session) = self.session.take() {
+            session.retire(&mut self.adopted);
+        }
+        self.out.set_hold(false);
         self.out.reset();
         self.presenter = Presenter::new();
         self.shown = None;
         self.state.on(Input::Stop, now);
     }
 
+    /// Recordings still holding a tuner after the viewer changed channel.
+    pub fn adopted_count(&self) -> u32 {
+        self.adopted.iter().filter(|i| !i.finished()).count() as u32
+    }
+
+    /// The ingest of the channel on screen, when a recording can share it.
+    pub fn share_tee(&self) -> Option<Arc<std::sync::Mutex<Option<crate::ingest::TeeFile>>>> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.ingest.as_ref().map(|i| Arc::clone(&i.tee)))
+    }
+
+    /// Live channel actually streaming (not a file, not merely highlighted).
+    pub fn live_channel(&self) -> Option<&Channel> {
+        let s = self.session.as_ref()?;
+        if s.file_hold.is_some() {
+            return None;
+        }
+        Some(&s.channel)
+    }
+
+    pub fn transport(&self) -> Option<Transport> {
+        let s = self.session.as_ref()?;
+        if s.file_hold.is_some() {
+            return Some(Transport {
+                paused: s
+                    .file_hold
+                    .as_ref()
+                    .is_some_and(|h| h.load(Ordering::Relaxed)),
+                can_seek: false,
+                at_live: false,
+                behind: Duration::ZERO,
+                full: false,
+                disk_low: false,
+                is_file: true,
+            });
+        }
+        let ring = s.ring.as_ref()?;
+        let st = ring.status();
+        Some(Transport {
+            paused: st.paused,
+            can_seek: true,
+            at_live: st.at_live,
+            behind: st.behind,
+            full: st.full,
+            disk_low: st.disk_low,
+            is_file: false,
+        })
+    }
+
+    /// Pause or resume. False when there's nothing that can pause (no rewind buffer).
+    pub fn toggle_pause(&mut self) -> bool {
+        let Some(s) = self.session.as_ref() else {
+            return false;
+        };
+        if let Some(hold) = s.file_hold.clone() {
+            let on = !hold.load(Ordering::Relaxed);
+            hold.store(on, Ordering::Relaxed);
+            self.out.set_hold(on);
+            return true;
+        }
+        let Some(ring) = s.ring.clone() else {
+            return false;
+        };
+        let on = !ring.paused();
+        ring.set_paused(on);
+        self.out.set_hold(on);
+        true
+    }
+
+    /// Step the rewind buffer by one segment. False when it isn't a live buffer.
+    pub fn seek_step(&mut self, delta: i32) -> bool {
+        let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
+            return false;
+        };
+        let Some(pos) = ring.seek_by(delta) else {
+            return false;
+        };
+        self.seek_player(pos);
+        true
+    }
+
+    pub fn jump_live(&mut self) -> bool {
+        let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
+            return false;
+        };
+        self.out.set_hold(false);
+        if let Some(pos) = ring.jump_live() {
+            self.seek_player(pos);
+        }
+        true
+    }
+
+    /// Move the running player. The decoder stays up; a fresh presenter forgets the
+    /// pictures from before the seek so they are not treated as a timestamp jump.
+    fn seek_player(&mut self, pos: u64) {
+        // Drop the timeline we're leaving before the new presenter reads the clock.
+        // Otherwise Live keeps the rewind clock and the new pictures wait on it.
+        self.out.flush();
+        if let Some(player) = self.session.as_ref().and_then(|s| s.player.as_ref()) {
+            player.request_seek(pos);
+            while player.frames.try_recv().is_ok() {}
+        }
+        // A fresh presenter forgets the queued pictures so they are not a timestamp
+        // jump. The picture already on screen stays until the new one is ready.
+        self.presenter = Presenter::new();
+        self.upload = None;
+    }
+
+    /// Play a finished recording through the same demuxer. Pause works; seeking doesn't
+    /// (there's no segment index on the file).
+    pub fn play_file(&mut self, path: &Path, title: &str, now: Instant) -> io::Result<()> {
+        self.stop(now);
+        let file = std::fs::File::open(path)?;
+        let hold = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hold2, stop2) = (Arc::clone(&hold), Arc::clone(&stop));
+        // Same paced path as rewind: a file can be read faster than realtime, and the
+        // live audio ring would skip ahead through it.
+        let player = Player::start_shift(
+            move |_io| {
+                Ok(Box::new(HoldRead {
+                    inner: file,
+                    hold: hold2,
+                    stop: stop2,
+                }) as Box<dyn ReadSeek>)
+            },
+            Arc::new(AtomicBool::new(false)),
+            self.out.clone(),
+            self.player_opts(),
+        );
+        self.state.on(Input::Tune, now);
+        self.state.on(Input::Answered, now);
+        self.session = Some(Session {
+            channel: Channel {
+                guide_number: "Rec".into(),
+                guide_name: title.to_string(),
+                url: path.display().to_string(),
+                ..Channel::default()
+            },
+            token: CancelToken::new(),
+            opening: None,
+            player: Some(player),
+            ring: None,
+            ingest: None,
+            handed_off: false,
+            file_hold: Some(hold),
+            file_stop: Some(stop),
+            codec: None,
+            hw: None,
+            tracks: Vec::new(),
+            track: None,
+            audio_codec: None,
+        });
+        Ok(())
+    }
+
+    fn player_opts(&self) -> PlayerOpts {
+        PlayerOpts {
+            hw: self.opts.hw,
+            deinterlace: self.opts.deinterlace,
+            language: self.opts.language.clone(),
+            track: self.opts.forced_track,
+        }
+    }
+
     fn start(&mut self, ctx: &egui::Context, c: Channel, now: Instant, how: Input) {
         // Old stream first: shut its socket so the tuner is free for the new request.
         if let Some(mut old) = self.session.take() {
-            old.close();
+            old.retire(&mut self.adopted);
         }
         self.out.reset();
         self.presenter = Presenter::new();
@@ -207,6 +427,11 @@ impl Playback {
             token,
             opening: Some(rx),
             player: None,
+            ring: None,
+            ingest: None,
+            handed_off: false,
+            file_hold: None,
+            file_stop: None,
             codec: None,
             hw: None,
             tracks: Vec::new(),
@@ -250,6 +475,7 @@ impl Playback {
                 self.pending = Some((c, at));
             }
         }
+        self.adopted.retain(|i| !i.finished());
         if self.state.due(now) {
             self.retry(ctx, now);
         }
@@ -278,13 +504,38 @@ impl Playback {
                     s.opening = None;
                     log::info!("tuner {} streaming", stream.resource().unwrap_or("?"));
                     self.state.on(Input::Answered, now);
+                    // Field access, not `&self`: `s` already borrows `session`.
                     let opts = PlayerOpts {
                         hw: self.opts.hw,
                         deinterlace: self.opts.deinterlace,
                         language: self.opts.language.clone(),
                         track: self.opts.forced_track,
                     };
-                    s.player = Some(Player::start(stream, self.out.clone(), opts));
+                    let token = s.token.clone();
+                    match SharedRing::open(shift_dir(), RingOpts::standard()) {
+                        Ok(ring) => {
+                            let ingest = Ingest::start(stream, ring.clone(), token);
+                            let paused = ring.paused_flag();
+                            let for_read = ring.clone();
+                            s.player = Some(Player::start_shift(
+                                move |io| {
+                                    let mut reader = for_read.reader(io.cancel);
+                                    reader.watch_seek(io.wake, io.armed);
+                                    Ok(Box::new(reader) as Box<dyn ReadSeek>)
+                                },
+                                paused,
+                                self.out.clone(),
+                                opts,
+                            ));
+                            s.ring = Some(ring);
+                            s.ingest = Some(ingest);
+                        }
+                        Err(e) => {
+                            // Live TV still works; pause and rewind need the disk.
+                            log::warn!("no rewind buffer ({e}); playing live only");
+                            s.player = Some(Player::start(stream, self.out.clone(), opts));
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     s.opening = None;
@@ -581,6 +832,46 @@ fn draw_box(ui: &egui::Ui, at: egui::Pos2, text: &str, size: f32, small: bool) -
         .rect_filled(r, 6.0, Color32::from_black_alpha(160));
     ui.painter().galley(at, g, Color32::WHITE);
     r.max.y
+}
+
+/// A new directory per tune, removed when the ring's last handle drops.
+fn shift_dir() -> std::path::PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let root = if cfg!(test) {
+        std::env::temp_dir().join(format!("tvtunerlink-shift-{}", std::process::id()))
+    } else {
+        crate::paths::data_dir().join("timeshift")
+    };
+    root.join(format!("{}-{id}", std::process::id()))
+}
+
+/// File playback: sit still while paused, and end the read when stopped.
+struct HoldRead<R> {
+    inner: R,
+    hold: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for HoldRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            if !self.hold.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Read + Seek> Seek for HoldRead<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
 
 #[cfg(test)]

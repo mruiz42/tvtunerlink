@@ -7,6 +7,23 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
 > Inc., used here only to describe compatibility.
 
+## Features (0.2)
+- **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
+  series of short files; the oldest is deleted when the window is full, so the cap
+  holds on any filesystem. Space pauses. Left and Right jump about 10 seconds to the
+  preceding keyframe and play from there at normal speed. Live sits about a second
+  and a half behind the broadcast. If the buffer fills while paused, it stops and
+  says "Buffer full" rather than erasing where you paused. It also stops growing if
+  the disk would drop under 1 GB free.
+- **Record** while the app is open: the channel you're watching shares that capture;
+  another channel needs a free tuner and will not kick you off the one you just
+  started. A slot starts 30 seconds early and ends 2 minutes late. Quitting the app
+  misses anything that comes due. Finished recordings play from Guide.
+- **Program guide** from SiliconDust (about 3 days of listings, no account upgrade).
+  The channel row shows what's on now; Guide lists now and upcoming for the selected
+  channel, and a program can be scheduled. The guide is cached and only refreshed
+  when it's older than 12 hours. If the guide can't be fetched, live TV still works.
+
 ## Features (0.1.x)
 - **Connect by IP** (or `host:port`): no network discovery needed, so it works over a
   VPN or across subnets. The address is remembered.
@@ -27,8 +44,8 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
   taken that a recording elsewhere might need.
 
-0.1.x is the finished watch-and-scan release. Larger ideas (program guide, recording, live
-pause/rewind, captions) are not part of this line.
+Captions, discovery across the LAN, a background recording service, series passes,
+the paid 14-day guide, a full channel grid, and copy-protected channels are not in 0.2.
 
 ## Keys
 | Key | Action |
@@ -37,6 +54,8 @@ pause/rewind, captions) are not part of this line.
 | Enter, double-click | play the selected channel |
 | digits, `.`, Enter | tune a channel number, e.g. `7` `.` `1` ⏎ |
 | Backspace | back to the previous channel |
+| Space | pause / resume |
+| ← / → | jump about 10 seconds back / forward (live TV) |
 | M, + / − | mute, volume |
 | A | next audio track |
 | F, double-click the picture | full screen (Esc leaves) |
@@ -62,6 +81,11 @@ Each launch writes a log (the last one is kept as `tvtunerlink.prev.log`):
 `~/Library/Logs/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),
 `%LOCALAPPDATA%\tvtunerlink\logs` (Windows). **Logs contain your tuner's address**;
 check before attaching one to an issue.
+
+Recordings and the guide cache live beside that, in the app data folder:
+`~/Library/Application Support/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),
+`%LOCALAPPDATA%\tvtunerlink` (Windows). Each recording is a `.ts` file plus a `.json`
+sidecar. `TVTUNERLINK_STATE` overrides the folder.
 
 ## Building
 Rust 1.95+, and FFmpeg 9.x development files (headers and shared libraries; LGPL builds

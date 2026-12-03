@@ -13,7 +13,9 @@ use device::{Channel, Device, Discover};
 use crate::Args;
 use crate::channels::{ChannelList, NumberEntry};
 use crate::connect::Connect;
+use crate::dvr::{self, Dvr};
 use crate::jobs::Job;
+use crate::paths;
 use crate::playback::{Playback, PlaybackOpts};
 use crate::scan::{self, ScanWindow};
 use crate::settings::{STORAGE_KEY, Settings};
@@ -34,6 +36,9 @@ struct Keys {
     track: bool,
     fullscreen: bool,
     stop: bool,
+    pause: bool,
+    left: bool,
+    right: bool,
 }
 
 /// The audio-delay setting's range, ms.
@@ -97,6 +102,10 @@ pub struct App {
     settings_open: bool,
     scan: ScanWindow,
     screenshot: Option<Screenshot>,
+    dvr: Dvr,
+    guide_open: bool,
+    /// Next guide "Record" is every week.
+    record_weekly: bool,
 }
 
 impl App {
@@ -107,6 +116,7 @@ impl App {
         screenshot: Option<Screenshot>,
     ) -> anyhow::Result<Self> {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        paths::clear_stale_timeshift();
         let rs = cc
             .wgpu_render_state
             .as_ref()
@@ -157,6 +167,9 @@ impl App {
             last_pointer_move: Instant::now(),
             settings_open: false,
             scan: ScanWindow::default(),
+            dvr: Dvr::open(paths::data_dir()),
+            guide_open: false,
+            record_weekly: false,
         })
     }
 
@@ -171,8 +184,10 @@ impl App {
         self.scan.set_device(Some(device.clone()));
         // A scan already running on the tuner (its web page, another app): show it.
         self.scan.check_running(ctx);
+        let auth = info.device_auth.clone();
         self.tuner = Some(Tuner { device, info });
         self.connect = None;
+        self.dvr.ensure_guide(ctx, auth.as_deref());
         self.reload_lineup(ctx);
     }
 
@@ -328,6 +343,9 @@ impl App {
                 track: letter(Key::A),
                 fullscreen: letter(Key::F),
                 stop: letter(Key::S),
+                pause: !typing_search && p(Key::Space),
+                left: !typing_search && p(Key::ArrowLeft),
+                right: !typing_search && p(Key::ArrowRight),
             }
         });
         if k.find {
@@ -394,6 +412,19 @@ impl App {
         if k.stop {
             self.playback.stop(now);
         }
+        if k.pause
+            && !self.entry.is_active(now)
+            && self.playback.is_active()
+            && !self.playback.toggle_pause()
+        {
+            self.toast("Pause needs the rewind buffer".into());
+        }
+        if (k.left || k.right) && !self.entry.is_active(now) && self.playback.is_active() {
+            let delta = if k.left { -1 } else { 1 };
+            if !self.playback.seek_step(delta) {
+                self.toast("Seek is for live TV".into());
+            }
+        }
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -437,6 +468,79 @@ impl App {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.button("Stop").on_hover_text("Stop (S)").clicked() {
                 self.playback.stop(now);
+            }
+            let transport = self.playback.transport();
+            let paused = transport.as_ref().is_some_and(|t| t.paused);
+            if ui
+                .add_enabled(
+                    transport.is_some(),
+                    egui::Button::new(if paused { "Resume" } else { "Pause" }),
+                )
+                .on_hover_text("Space")
+                .clicked()
+            {
+                self.playback.toggle_pause();
+            }
+            let can_seek = transport.as_ref().is_some_and(|t| t.can_seek);
+            if ui
+                .add_enabled(can_seek, egui::Button::new("−10s"))
+                .on_hover_text("Left")
+                .clicked()
+            {
+                self.playback.seek_step(-1);
+            }
+            if ui
+                .add_enabled(can_seek, egui::Button::new("+10s"))
+                .on_hover_text("Right")
+                .clicked()
+            {
+                self.playback.seek_step(1);
+            }
+            if ui
+                .add_enabled(can_seek, egui::Button::new("Live"))
+                .clicked()
+            {
+                self.playback.jump_live();
+            }
+            if let Some(t) = &transport {
+                let label = if t.disk_low {
+                    "Disk almost full".to_string()
+                } else if t.full {
+                    "Buffer full".to_string()
+                } else if t.is_file {
+                    if t.paused {
+                        "Paused".into()
+                    } else {
+                        "Playing".into()
+                    }
+                } else if t.paused {
+                    "Paused".into()
+                } else if t.at_live {
+                    "Live".into()
+                } else {
+                    format!("−{}s", t.behind.as_secs())
+                };
+                ui.label(RichText::new(label).small().weak());
+            }
+            let playing = self.playback.live_channel().map(|c| c.guide_number.clone());
+            if ui
+                .add_enabled(playing.is_some(), egui::Button::new("Record"))
+                .on_hover_text("Record this channel for an hour (the app has to stay open)")
+                .clicked()
+                && let Some(n) = playing
+                && let Some(c) = self.list.get(&n).cloned()
+            {
+                if c.is_drm() {
+                    self.toast("Copy-protected channels can't be recorded".into());
+                } else {
+                    match self
+                        .dvr
+                        .record_for(&c.guide_number, &c.guide_name, 3600, false)
+                    {
+                        Ok(()) => self.toast(format!("Scheduled {}", c.guide_name)),
+                        Err(e) => self.toast(e),
+                    }
+                }
             }
             if ui
                 .button("Ch −")
@@ -533,6 +637,182 @@ impl App {
         });
     }
 
+    fn tick_dvr(&mut self, ctx: &egui::Context) -> Vec<String> {
+        let (count, auth) = match &self.tuner {
+            Some(t) => (t.info.tuner_count.unwrap_or(1), t.info.device_auth.clone()),
+            None => (1, None),
+        };
+        if self.tuner.is_some() {
+            self.dvr.ensure_guide(ctx, auth.as_deref());
+        }
+        let live = self.playback.live_channel().map(|c| dvr::Live {
+            guide_number: c.guide_number.clone(),
+            sharing: self.playback.share_tee().is_some(),
+            adopted: self.playback.adopted_count(),
+        });
+        let share = self.playback.share_tee();
+        let device = self.tuner.as_ref().map(|t| t.device.clone());
+        let numbers: Vec<String> = self
+            .dvr
+            .slots()
+            .iter()
+            .filter(|s| s.is_open())
+            .map(|s| s.guide_number.clone())
+            .collect();
+        let ready = self.list.len_all() > 0;
+        let snaps: Vec<(String, dvr::Chan)> = numbers
+            .iter()
+            .filter_map(|n| {
+                let c = self.list.get(n)?;
+                Some((
+                    n.clone(),
+                    dvr::Chan {
+                        url: c.url.clone(),
+                        drm: c.is_drm(),
+                        name: c.guide_name.clone(),
+                    },
+                ))
+            })
+            .collect();
+        let drive = dvr::Drive {
+            device: device.as_ref(),
+            tuner_count: count,
+            live: live.as_ref(),
+            share_tee: share,
+            lineup_ready: ready,
+        };
+        self.dvr.tick(&drive, |n| {
+            snaps
+                .iter()
+                .find(|(num, _)| num == n)
+                .map(|(_, ch)| dvr::Chan {
+                    url: ch.url.clone(),
+                    drm: ch.drm,
+                    name: ch.name.clone(),
+                })
+        })
+    }
+
+    fn guide_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.guide_open;
+        let mut play: Option<(String, String)> = None;
+        let mut schedule: Option<(String, String, i64, i64)> = None;
+        let mut weekly = self.record_weekly;
+        egui::Window::new("Guide")
+            .open(&mut open)
+            .default_width(420.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if let Some(err) = self.dvr.guide_error() {
+                    ui.label(
+                        RichText::new(err)
+                            .small()
+                            .color(Color32::from_rgb(235, 110, 100)),
+                    );
+                }
+                ui.checkbox(&mut weekly, "Every week")
+                    .on_hover_text("The next recording you add repeats seven days later");
+                ui.label(RichText::new(
+                    "Recordings run only while tvtunerlink is open. Quitting marks a slot missed.",
+                ).small().weak());
+                ui.separator();
+                let selected = self.selected.clone();
+                if let Some(n) = &selected {
+                    ui.label(RichText::new(format!("Channel {n}")).strong());
+                    let rows: Vec<(String, i64, i64, bool)> = self
+                        .dvr
+                        .upcoming(n)
+                        .into_iter()
+                        .map(|p| {
+                            (
+                                p.title.clone(),
+                                p.start,
+                                p.stop,
+                                p.start <= crate::ingest::unix_now(),
+                            )
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        ui.label("No listings for this channel.");
+                    }
+                    for (title, start, stop, now_on) in rows {
+                        ui.horizontal(|ui| {
+                            let when = if now_on {
+                                "Now".to_string()
+                            } else {
+                                dvr::format_when(start)
+                            };
+                            ui.label(RichText::new(when).small().weak());
+                            ui.label(title.clone());
+                            if ui.button("Record").clicked() {
+                                schedule = Some((n.clone(), title, start, stop));
+                            }
+                        });
+                    }
+                } else {
+                    ui.label("Select a channel to see what's on.");
+                }
+                ui.separator();
+                ui.label(RichText::new("Recordings").strong());
+                let slots: Vec<_> = self
+                    .dvr
+                    .slots()
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.id,
+                            s.guide_number.clone(),
+                            s.title.clone(),
+                            s.state,
+                            s.path.clone(),
+                            s.start,
+                            s.error.clone(),
+                        )
+                    })
+                    .collect();
+                if slots.is_empty() {
+                    ui.label(RichText::new("Nothing scheduled.").weak());
+                }
+                for (_id, num, title, state, path, start, err) in slots {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{num}  {title}")).small());
+                        ui.label(
+                            RichText::new(format!("{state:?}  {}", dvr::format_when(start)))
+                                .small()
+                                .weak(),
+                        );
+                        if path.is_some()
+                            && matches!(state, device::RecState::Done | device::RecState::Missed)
+                            && ui.button("Play").clicked()
+                        {
+                            play = Some((path.clone().unwrap_or_default(), title));
+                        }
+                    });
+                    if let Some(err) = err {
+                        ui.label(RichText::new(err).small().weak());
+                    }
+                }
+            });
+        self.guide_open = open;
+        self.record_weekly = weekly;
+        if let Some((num, title, start, stop)) = schedule {
+            match self
+                .dvr
+                .schedule(&num, &title, start, stop, self.record_weekly)
+            {
+                Ok(()) => self.toast(format!("Scheduled {title}")),
+                Err(e) => self.toast(e),
+            }
+        }
+        if let Some((path, title)) = play
+            && let Err(e) =
+                self.playback
+                    .play_file(std::path::Path::new(&path), &title, Instant::now())
+        {
+            self.toast(format!("Can't play {title}: {e}"));
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("Settings")
@@ -580,6 +860,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("About").clicked() {
                     self.about_open = true;
+                }
+                if ui
+                    .button("Guide")
+                    .on_hover_text("What's on, and scheduled recordings")
+                    .clicked()
+                {
+                    self.guide_open = true;
                 }
                 if ui.button("Change tuner").clicked() {
                     self.change_tuner(&ctx);
@@ -698,8 +985,13 @@ impl App {
                         )
                         .selectable(false),
                     );
+                    let title = self
+                        .dvr
+                        .on_now_title(&c.guide_number)
+                        .map(|t| format!("{}  ·  {t}", c.guide_name))
+                        .unwrap_or_else(|| c.guide_name.clone());
                     row.add(
-                        egui::Label::new(RichText::new(&c.guide_name).color(text_color))
+                        egui::Label::new(RichText::new(title).color(text_color))
                             .selectable(false)
                             .truncate(),
                     );
@@ -993,6 +1285,9 @@ impl eframe::App for App {
             self.stepping = false;
         }
         self.playback.set_audio_delay(self.settings.audio_delay_ms);
+        for msg in self.tick_dvr(&ctx) {
+            self.toast(msg);
+        }
         // Full screen: only the picture, until the mouse moves.
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             self.last_pointer_move = now;
@@ -1027,6 +1322,7 @@ impl eframe::App for App {
             self.set_fullscreen(&ctx, on);
         }
         self.settings_window(&ctx);
+        self.guide_window(&ctx);
         let mut scan_actions = self.scan.update(&ctx, now);
         scan_actions.extend(self.scan.ui(&ctx, now));
         for a in scan_actions {

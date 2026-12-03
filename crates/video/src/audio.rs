@@ -90,6 +90,11 @@ impl AudioDecoder {
         }
         Ok(out)
     }
+
+    /// Drop decoded samples still inside the decoder (a seek). The decoder stays open.
+    pub fn flush(&mut self) {
+        self.dec.flush();
+    }
 }
 
 /// Read sample `i` of plane/buffer `bytes` as f32.

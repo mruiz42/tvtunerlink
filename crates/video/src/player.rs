@@ -14,12 +14,13 @@
 //! socket shutdown frees the tuner at once), so the joins are quick and happen in the
 //! background.
 
-use std::io::{self, Read};
+use std::collections::VecDeque;
+use std::io::{self, Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -130,6 +131,124 @@ impl Read for QueueReader {
     }
 }
 
+/// A readable, seekable byte source. One trait so it can be a trait object
+/// (`dyn Read + Seek` is not allowed: both are non-auto traits).
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Passed to the opener of a disk-backed stream so the reader can be interrupted
+/// for a seek once the demuxer has finished probing.
+pub struct ShiftIo {
+    pub cancel: Arc<AtomicBool>,
+    /// Raised while a seek is waiting to be applied.
+    pub wake: Arc<AtomicBool>,
+    /// Set by the demuxer after the stream is open. Before that, `wake` is ignored.
+    pub armed: Arc<AtomicBool>,
+}
+
+struct SeekCtrl {
+    pos: Mutex<Option<u64>>,
+    wake: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    video: Arc<VidQ>,
+}
+
+/// Video packets the demuxer can drop on a seek. The live path does not use this.
+struct VidQ {
+    inner: Mutex<VecDeque<VidItem>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+struct VidItem {
+    epoch: u64,
+    pts_us: Option<i64>,
+    pkt: ff::Packet,
+}
+
+/// About 1.5 s of pictures, and a hard cap so a stream with no PTS cannot grow forever.
+const PACE_PACKETS: usize = 180;
+const PACE_SPAN_US: i64 = 1_500_000;
+
+impl VidQ {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<VidItem>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn covers(q: &VecDeque<VidItem>) -> bool {
+        if q.len() >= PACE_PACKETS {
+            return true;
+        }
+        let Some(first) = q.iter().find_map(|i| i.pts_us) else {
+            return q.len() >= 48;
+        };
+        let Some(last) = q.iter().rev().find_map(|i| i.pts_us) else {
+            return q.len() >= 48;
+        };
+        last.saturating_sub(first) >= PACE_SPAN_US
+    }
+
+    /// Block while the queue already holds [`PACE_AUDIO`] of pictures. False if cancelled.
+    fn push(&self, item: VidItem, cancel: &AtomicBool, wake: &AtomicBool) -> bool {
+        let mut g = self.lock();
+        loop {
+            if self.closed.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if wake.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !Self::covers(&g) {
+                g.push_back(item);
+                self.cv.notify_all();
+                return true;
+            }
+            let (ng, _) = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(30))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+
+    fn pop(&self, cancel: &AtomicBool) -> Option<VidItem> {
+        let mut g = self.lock();
+        loop {
+            if let Some(item) = g.pop_front() {
+                self.cv.notify_all();
+                return Some(item);
+            }
+            if self.closed.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (ng, _) = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+}
+
 /// A running playback. Dropping it stops it (threads are joined in the background).
 pub struct Player {
     /// Frames dropped because nobody was taking them (hidden window).
@@ -141,6 +260,8 @@ pub struct Player {
     pub frames: Receiver<Frame>,
     /// Events, see [`PlayerEvent`].
     pub events: Receiver<PlayerEvent>,
+    /// Set for disk-backed playback, which can seek without rebuilding the decoder.
+    seek: Option<Arc<SeekCtrl>>,
 }
 
 const NO_REQUEST: usize = usize::MAX;
@@ -184,7 +305,9 @@ impl Player {
         let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
         let o = opts.clone();
         threads.push(spawn("tv-demux", move || {
-            demux_loop(reader, audio, pkt_tx, setup_tx, ev, c, tr, o, net_error)
+            demux_loop(
+                reader, audio, pkt_tx, setup_tx, ev, c, tr, o, net_error, None,
+            )
         }));
 
         let c = cancel.clone();
@@ -200,7 +323,106 @@ impl Player {
             threads,
             frames,
             events,
+            seek: None,
         }
+    }
+
+    /// Play a source that can block between packets (the rewind ring or a recording).
+    /// `open` is called once the stream isn't paused. `paused` is polled between
+    /// packets: while set, nothing is read, so the ring can grow behind the playhead.
+    ///
+    /// The demuxer waits once about [`PACE_AUDIO`] is buffered, and a seek flushes this
+    /// player instead of building a new one.
+    pub fn start_shift<F>(
+        open: F,
+        paused: Arc<AtomicBool>,
+        audio: Arc<AudioOut>,
+        opts: PlayerOpts,
+    ) -> Self
+    where
+        F: FnOnce(ShiftIo) -> io::Result<Box<dyn ReadSeek>> + Send + 'static,
+    {
+        crate::init();
+        audio.reset();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let track_req = Arc::new(AtomicUsize::new(NO_REQUEST));
+        let (ev_tx, events) = channel();
+        let (frame_tx, frames) = sync_channel::<Frame>(FRAME_QUEUE);
+        let (setup_tx, setup_rx) = channel::<(Codec, Option<ff::codec::Parameters>)>();
+        let net_error = Arc::new(Mutex::new(None));
+        let seek = Arc::new(SeekCtrl {
+            pos: Mutex::new(None),
+            wake: Arc::new(AtomicBool::new(false)),
+            armed: Arc::new(AtomicBool::new(false)),
+            epoch: Arc::new(AtomicU64::new(1)),
+            video: VidQ::new(),
+        });
+
+        let mut threads = Vec::new();
+        let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
+        let o = opts.clone();
+        let seek_d = Arc::clone(&seek);
+        threads.push(spawn("tv-demux", move || {
+            while paused.load(Ordering::Relaxed) {
+                if c.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if c.load(Ordering::Relaxed) {
+                return;
+            }
+            let reader = match open(ShiftIo {
+                cancel: Arc::clone(&c),
+                wake: Arc::clone(&seek_d.wake),
+                armed: Arc::clone(&seek_d.armed),
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !c.load(Ordering::Relaxed) {
+                        let _ = ev.send(PlayerEvent::Stopped(StopReason::Failed(format!(
+                            "can't read the stream: {e}"
+                        ))));
+                    }
+                    return;
+                }
+            };
+            demux_paced(
+                reader, audio, setup_tx, ev, c, tr, o, net_error, paused, seek_d,
+            );
+        }));
+
+        let c = cancel.clone();
+        let discarded = Arc::new(AtomicU64::new(0));
+        let d = discarded.clone();
+        let seek_v = Arc::clone(&seek);
+        threads.push(spawn("tv-video", move || {
+            video_paced(setup_rx, seek_v, frame_tx, ev_tx, c, opts, d)
+        }));
+        Self {
+            discarded,
+            cancel,
+            track_req,
+            threads,
+            frames,
+            events,
+            seek: Some(seek),
+        }
+    }
+
+    /// Seek a disk-backed player to a session offset. The decoder stays up; the demuxer
+    /// flushes and continues from that byte. False when this player has no seek.
+    pub fn request_seek(&self, pos: u64) -> bool {
+        let Some(seek) = &self.seek else {
+            return false;
+        };
+        // Bump before the demuxer notices, so the video thread drops pictures it already
+        // decoded and the GUI does not resync onto them.
+        seek.epoch.fetch_add(1, Ordering::SeqCst);
+        seek.video.clear();
+        *seek.pos.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+        seek.wake.store(true, Ordering::SeqCst);
+        true
     }
 
     /// Switch the audio track (index into the `Opened`/`Tracks` list). Video continues;
@@ -212,6 +434,10 @@ impl Player {
     /// Ask the threads to stop (non-blocking). Close the source first to free the tuner.
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        if let Some(seek) = &self.seek {
+            seek.wake.store(true, Ordering::SeqCst);
+            seek.video.close();
+        }
     }
 
     /// Decoded frames dropped because the consumer wasn't draining them (e.g. the window
@@ -310,8 +536,8 @@ pub fn default_track(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn demux_loop(
-    reader: QueueReader,
+fn demux_loop<R: Read + Send + 'static>(
+    reader: R,
     audio: Arc<AudioOut>,
     pkt_tx: SyncSender<ff::Packet>,
     setup_tx: Sender<(Codec, Option<ff::codec::Parameters>)>,
@@ -320,6 +546,7 @@ fn demux_loop(
     track_req: Arc<AtomicUsize>,
     opts: PlayerOpts,
     net_error: Arc<Mutex<Option<String>>>,
+    paused: Option<Arc<AtomicBool>>,
 ) {
     let stop_reason = |fallback: StopReason| -> StopReason {
         match net_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -374,6 +601,11 @@ fn demux_loop(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+        if paused.as_ref().is_some_and(|p| p.load(Ordering::Relaxed)) {
+            // Don't pull the ring while paused: that's the rewind window growing.
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
         let req = track_req.swap(NO_REQUEST, Ordering::Relaxed);
         if req != NO_REQUEST && Some(req) != track && d.select_track(req) {
             track = Some(req);
@@ -423,7 +655,28 @@ fn demux_loop(
                     match a.decode(&p.packet) {
                         Ok(pcm) => {
                             for x in &pcm {
-                                audio.push(x);
+                                if paused.is_some() {
+                                    // The bytes are already on disk. Read them at the
+                                    // speed the sound card plays, or a seek races
+                                    // through the buffer and snaps back to live.
+                                    while !audio.has_room() {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let step = if paused
+                                            .as_ref()
+                                            .is_some_and(|p| p.load(Ordering::Relaxed))
+                                        {
+                                            30
+                                        } else {
+                                            10
+                                        };
+                                        std::thread::sleep(Duration::from_millis(step));
+                                    }
+                                    audio.push_keeping(x);
+                                } else {
+                                    audio.push(x);
+                                }
                             }
                         }
                         Err(e) => {
@@ -507,6 +760,357 @@ fn video_loop(
                     discarded.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
+    }
+}
+
+/// Disk-backed demux: wait for the audio clock, and seek without reopening.
+#[allow(clippy::too_many_arguments)]
+fn demux_paced<R: Read + Seek + Send + 'static>(
+    reader: R,
+    audio: Arc<AudioOut>,
+    setup_tx: Sender<(Codec, Option<ff::codec::Parameters>)>,
+    ev: Sender<PlayerEvent>,
+    cancel: Arc<AtomicBool>,
+    track_req: Arc<AtomicUsize>,
+    opts: PlayerOpts,
+    net_error: Arc<Mutex<Option<String>>>,
+    paused: Arc<AtomicBool>,
+    seek: Arc<SeekCtrl>,
+) {
+    let stop_reason = |fallback: StopReason| -> StopReason {
+        match net_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            Some(e) => StopReason::Lost(e),
+            None => fallback,
+        }
+    };
+    let mut d = match Demuxer::open_seekable(
+        reader,
+        Arc::clone(&cancel),
+        Arc::clone(&seek.wake),
+        Arc::clone(&seek.armed),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = ev.send(PlayerEvent::Stopped(stop_reason(StopReason::Failed(
+                    format!("can't read the stream: {e}"),
+                ))));
+            }
+            return;
+        }
+    };
+    // Seeks that arrived during the probe are taken below; arming first lets a seek
+    // that arrives now interrupt the next blocked read.
+    seek.armed.store(true, Ordering::SeqCst);
+    let Some((codec, params)) = d.video() else {
+        let _ = ev.send(PlayerEvent::Stopped(StopReason::Failed(
+            "no video in this stream".into(),
+        )));
+        return;
+    };
+    if setup_tx.send((codec, Some(params))).is_err() {
+        return;
+    }
+    let mut track = default_track(d.tracks(), opts.language.as_deref(), opts.track);
+    if let Some(t) = track {
+        d.select_track(t);
+    }
+    let open_audio = |d: &Demuxer, t: Option<usize>| -> Option<AudioDecoder> {
+        let p = d.track_parameters(t?)?;
+        match AudioDecoder::new(p) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                None
+            }
+        }
+    };
+    let mut adec = open_audio(&d, track);
+    let _ = ev.send(PlayerEvent::Opened {
+        codec,
+        tracks: d.tracks().to_vec(),
+        track,
+    });
+    let _ = ev.send(PlayerEvent::Audio(
+        adec.as_ref()
+            .and(track)
+            .and_then(|t| d.tracks().get(t))
+            .map(|t| t.codec.clone()),
+    ));
+    let mut audio_errors = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if paused.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+        if let Some(pos) = take_seek(&seek) {
+            apply_seek(&mut d, &audio, &mut adec, pos);
+            continue;
+        }
+        let req = track_req.swap(NO_REQUEST, Ordering::Relaxed);
+        if req != NO_REQUEST && Some(req) != track && d.select_track(req) {
+            track = Some(req);
+            audio.flush();
+            adec = open_audio(&d, track);
+            let _ = ev.send(PlayerEvent::Tracks {
+                tracks: d.tracks().to_vec(),
+                track,
+            });
+        }
+        // Read at the speed the sound card plays. A file would otherwise be decoded
+        // in one burst and the audio ring would throw the beginning away.
+        while !audio.paced_room() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if seek.wake.load(Ordering::SeqCst) || paused.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if seek.wake.load(Ordering::SeqCst) || paused.load(Ordering::Relaxed) {
+            continue;
+        }
+        let p = match d.read() {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                if let Some(pos) = take_seek(&seek) {
+                    apply_seek(&mut d, &audio, &mut adec, pos);
+                    continue;
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = ev.send(PlayerEvent::Stopped(stop_reason(StopReason::Ended)));
+                }
+                return;
+            }
+            Err(crate::Error::Ffmpeg(ff::Error::Exit)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(pos) = take_seek(&seek) {
+                    apply_seek(&mut d, &audio, &mut adec, pos);
+                    continue;
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = ev.send(PlayerEvent::Stopped(stop_reason(StopReason::Ended)));
+                }
+                return;
+            }
+            Err(e) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = ev.send(PlayerEvent::Stopped(stop_reason(StopReason::Lost(
+                        e.to_string(),
+                    ))));
+                }
+                return;
+            }
+        };
+        if seek.wake.load(Ordering::SeqCst) {
+            continue;
+        }
+        if d.take_tracks_changed() {
+            let new = d.selected_track();
+            if new != track {
+                track = new;
+                adec = open_audio(&d, track);
+            }
+            let _ = ev.send(PlayerEvent::Tracks {
+                tracks: d.tracks().to_vec(),
+                track,
+            });
+        }
+        match p.kind {
+            PacketKind::Video => {
+                let pts_us = p.packet.pts().map(|t| crate::deint::to_us(t, (1, 90_000)));
+                let item = VidItem {
+                    epoch: seek.epoch.load(Ordering::SeqCst),
+                    pts_us,
+                    pkt: p.packet,
+                };
+                if !seek.video.push(item, &cancel, &seek.wake) && !cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            PacketKind::Audio(_) => {
+                if let Some(a) = adec.as_mut() {
+                    match a.decode(&p.packet) {
+                        Ok(pcm) => {
+                            for x in &pcm {
+                                while !audio.paced_room() {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if seek.wake.load(Ordering::SeqCst)
+                                        || paused.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                if seek.wake.load(Ordering::SeqCst)
+                                    || paused.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                audio.push_keeping(x);
+                            }
+                        }
+                        Err(e) => {
+                            audio_errors += 1;
+                            if audio_errors == 1 {
+                                log::debug!("audio decode error (continuing): {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn take_seek(seek: &SeekCtrl) -> Option<u64> {
+    let mut g = seek.pos.lock().unwrap_or_else(|e| e.into_inner());
+    if !seek.wake.load(Ordering::SeqCst) {
+        return None;
+    }
+    let pos = g.take();
+    seek.wake.store(false, Ordering::SeqCst);
+    pos
+}
+
+fn apply_seek(d: &mut Demuxer, audio: &AudioOut, adec: &mut Option<AudioDecoder>, pos: u64) {
+    audio.flush();
+    if let Some(a) = adec {
+        a.flush();
+    }
+    if let Err(e) = d.seek_byte(pos) {
+        log::warn!("seek failed, playback continues from here: {e}");
+    }
+}
+
+fn video_paced(
+    setup: Receiver<(Codec, Option<ff::codec::Parameters>)>,
+    seek: Arc<SeekCtrl>,
+    frames: SyncSender<Frame>,
+    ev: Sender<PlayerEvent>,
+    cancel: Arc<AtomicBool>,
+    opts: PlayerOpts,
+    discarded: Arc<AtomicU64>,
+) {
+    let Ok((codec, params)) = setup.recv() else {
+        return;
+    };
+    let mut v = match VideoPipeline::new(codec, params, opts.hw, opts.deinterlace) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ev.send(PlayerEvent::Stopped(StopReason::Failed(format!(
+                "can't decode {}: {e}",
+                codec.name()
+            ))));
+            return;
+        }
+    };
+    if let Some(hw) = v.hw_backend() {
+        log::info!("video: {} via {hw}", codec.name());
+    }
+    let _ = ev.send(PlayerEvent::Decoder { hw: v.hw_backend() });
+    let mut seen = seek.epoch.load(Ordering::SeqCst);
+    let mut first = true;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = seek.epoch.load(Ordering::SeqCst);
+        if now != seen {
+            v.discard();
+            seen = now;
+        }
+        let Some(item) = seek.video.pop(&cancel) else {
+            return;
+        };
+        let now = seek.epoch.load(Ordering::SeqCst);
+        if now != seen || item.epoch != seen {
+            v.discard();
+            seen = now;
+            continue;
+        }
+        let hw_before = v.hw_backend();
+        let out = match v.push(&item.pkt) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = ev.send(PlayerEvent::Stopped(StopReason::Failed(e.to_string())));
+                return;
+            }
+        };
+        if v.hw_backend() != hw_before {
+            let _ = ev.send(PlayerEvent::Decoder { hw: v.hw_backend() });
+        }
+        let now = seek.epoch.load(Ordering::SeqCst);
+        if now != seen {
+            v.discard();
+            seen = now;
+            continue;
+        }
+        for f in out {
+            match send_frame_paced(&frames, f, &cancel, &seek.epoch, seen) {
+                FrameSend::Queued => {
+                    if first {
+                        first = false;
+                        let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
+                    }
+                }
+                FrameSend::Stale => {
+                    // A seek arrived while this picture waited for the GUI.
+                    discarded.fetch_add(1, Ordering::Relaxed);
+                    v.discard();
+                    seen = seek.epoch.load(Ordering::SeqCst);
+                    break;
+                }
+                FrameSend::Closed => return,
+            }
+        }
+    }
+}
+
+enum FrameSend {
+    Queued,
+    /// The seek epoch moved; the picture was not shown.
+    Stale,
+    /// The GUI dropped the frame channel, or playback was cancelled.
+    Closed,
+}
+
+/// Block until the GUI takes the frame. A hidden window stops this thread, and the
+/// demuxer behind it; the ingest thread keeps reading the tuner.
+fn send_frame_paced(
+    frames: &SyncSender<Frame>,
+    frame: Frame,
+    cancel: &AtomicBool,
+    epoch: &AtomicU64,
+    seen: u64,
+) -> FrameSend {
+    let mut frame = Some(frame);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return FrameSend::Closed;
+        }
+        if epoch.load(Ordering::SeqCst) != seen {
+            return FrameSend::Stale;
+        }
+        match frames.try_send(frame.take().expect("frame waiting")) {
+            Ok(()) => return FrameSend::Queued,
+            Err(TrySendError::Disconnected(_)) => return FrameSend::Closed,
+            Err(TrySendError::Full(back)) => {
+                frame = Some(back);
+                std::thread::sleep(Duration::from_millis(30));
             }
         }
     }

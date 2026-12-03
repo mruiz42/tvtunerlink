@@ -22,6 +22,10 @@ pub struct Discover {
     pub base_url: Option<String>,
     #[serde(rename = "LineupURL")]
     pub lineup_url: Option<String>,
+    /// Short-lived token for the SiliconDust program guide. Missing on some firmware;
+    /// the guide is optional and live TV does not need it.
+    #[serde(rename = "DeviceAuth")]
+    pub device_auth: Option<String>,
 }
 
 impl Discover {

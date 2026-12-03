@@ -265,6 +265,10 @@ pub struct VideoPipeline {
     /// PTS (90 kHz) of the first keyframe fed; earlier output is open-GOP leftovers.
     first_key_pts: Option<i64>,
     seen_key: bool,
+    /// After a seek, feed the first video packet even when FFmpeg left the key
+    /// flag unset. Broadcast TS often sets that flag only on the random-access
+    /// bit, so waiting for it skips to the next flagged packet.
+    accept_unflagged: bool,
     frames_out: u64,
     errors_since_frame: u32,
     errors_total: u64,
@@ -315,6 +319,7 @@ impl VideoPipeline {
             scaler: None,
             first_key_pts: None,
             seen_key: false,
+            accept_unflagged: false,
             frames_out: 0,
             errors_since_frame: 0,
             errors_total: 0,
@@ -356,12 +361,18 @@ impl VideoPipeline {
     /// presentation order. Decode errors are counted, not returned: a weak signal must
     /// not stop playback. Errors are only for broken setups (filter graph, transfer).
     pub fn push(&mut self, pkt: &ff::Packet) -> Result<Vec<Frame>, Error> {
+        // A seek that did not land on an I-frame: try this packet once. If the
+        // decoder rejects it, go back to waiting for a flagged key, instead of
+        // treating every following P-frame as part of a picture that never starts.
+        let forced = !self.seen_key && self.accept_unflagged && !pkt.is_key();
         if !self.seen_key {
-            if !pkt.is_key() {
+            if pkt.is_key() || self.accept_unflagged {
+                self.seen_key = true;
+                self.first_key_pts = pkt.pts();
+                self.accept_unflagged = false;
+            } else {
                 return Ok(Vec::new());
             }
-            self.seen_key = true;
-            self.first_key_pts = pkt.pts();
         }
         let mut raw = Vec::new();
         let sent = if self.inject_failures > 0 {
@@ -401,7 +412,25 @@ impl VideoPipeline {
                 self.errors_since_frame = 0;
             }
         }
-        self.finish(raw)
+        let out = self.finish(raw)?;
+        if forced && out.is_empty() && self.errors_since_frame > 0 {
+            self.seen_key = false;
+            self.first_key_pts = None;
+        }
+        Ok(out)
+    }
+
+    /// Drop pictures still inside the decoder (a seek). `avcodec_flush_buffers`, not an
+    /// end-of-stream drain, so the hardware decoder stays open. The next keyframe
+    /// starts a new run; if that decoder then keeps failing, the usual software
+    /// fallback replaces it.
+    pub fn discard(&mut self) {
+        self.dec.dec.flush();
+        self.deint.reset();
+        self.seen_key = false;
+        self.first_key_pts = None;
+        self.errors_since_frame = 0;
+        self.accept_unflagged = true;
     }
 
     /// End of stream: the frames still inside the decoder and the deinterlacer.

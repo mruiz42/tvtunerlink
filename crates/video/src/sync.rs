@@ -24,7 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Frame, Pcm};
@@ -42,6 +42,10 @@ pub const AUDIO_BAND: Duration = Duration::from_millis(150);
 const REPRIME: Duration = Duration::from_millis(150);
 /// More than this buffered means we fell behind (a stall): drop back to the target.
 pub const AUDIO_CAP: Duration = Duration::from_secs(1);
+/// Disk-backed playback (live-with-buffer, seek, a recording) waits once this much
+/// audio is buffered. The sound card then drains it at 1×. Cutting the front would
+/// skip ahead through a rewind.
+pub const PACE_AUDIO: Duration = Duration::from_millis(1500);
 /// For this long after playback starts, audio above target + band is trimmed to that at
 /// once: the probe's backlog arrives in one burst right after the start (measured: up
 /// to ~230 ms extra on an SD channel), nothing has been heard yet so the cut is inaudible,
@@ -172,6 +176,27 @@ impl AudioRing {
             self.skip(self.frames - high);
             self.avg_frames = self.frames as f64;
         }
+    }
+
+    /// Like [`AudioRing::push`], but never drops the front.
+    ///
+    /// A rewind seek or a recording can be read far faster than realtime. Dropping the
+    /// front there skips ahead through the buffer (the picture races, then settles on
+    /// the live edge). The caller waits until [`AudioOut::has_room`] instead.
+    pub fn push_keeping(&mut self, pcm: &Pcm) {
+        if pcm.rate == 0 || pcm.channels != 2 || pcm.samples.is_empty() {
+            return;
+        }
+        if pcm.rate != self.rate {
+            self.clear();
+            self.rate = pcm.rate;
+        }
+        self.frames += (pcm.samples.len() / 2) as u64;
+        self.chunks.push_back(Chunk {
+            pts_us: pcm.pts_us,
+            samples: pcm.samples.clone(),
+            pos: 0,
+        });
     }
 
     /// Drop `n` sample frames from the front.
@@ -357,6 +382,9 @@ pub struct AudioOut {
     /// PTS the sound should resume from after a refill (`i64::MIN`: none), set by the
     /// presenter while it bridges.
     resume_pts: AtomicI64,
+    /// Pause / a frozen rewind spot: pull silence and leave the clock where it is, so
+    /// the picture doesn't freewheel ahead of a stream nobody is reading.
+    hold: AtomicBool,
 }
 
 impl Default for AudioOut {
@@ -367,6 +395,7 @@ impl Default for AudioOut {
             rate: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
             resume_pts: AtomicI64::new(i64::MIN),
+            hold: AtomicBool::new(false),
         }
     }
 }
@@ -380,11 +409,33 @@ impl AudioOut {
         self.ring.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Player side: add decoded audio.
+    /// Player side: add decoded audio. A burst past [`AUDIO_CAP`] drops the front so a
+    /// live tuner can catch the broadcast after a stall.
     pub fn push(&self, pcm: &Pcm) {
         let mut r = self.ring();
         r.push(pcm);
         self.rate.store(r.rate(), Ordering::Relaxed);
+    }
+
+    /// Add decoded audio without discarding anything already buffered.
+    pub fn push_keeping(&self, pcm: &Pcm) {
+        let mut r = self.ring();
+        r.push_keeping(pcm);
+        self.rate.store(r.rate(), Ordering::Relaxed);
+    }
+
+    /// False when the ring is at the drift band. A paced reader waits, instead of
+    /// pushing more and letting [`AudioRing::push`] throw away the beginning.
+    pub fn has_room(&self) -> bool {
+        let r = self.ring();
+        r.rate() == 0 || r.level() < AUDIO_TARGET + AUDIO_BAND
+    }
+
+    /// False once a disk-backed stream has about [`PACE_AUDIO`] buffered. The demuxer
+    /// waits on this so a file is played at 1×.
+    pub fn paced_room(&self) -> bool {
+        let r = self.ring();
+        r.rate() == 0 || r.level() < PACE_AUDIO
     }
 
     /// Drop buffered audio (track switch, discontinuity, stop). The clock stops until
@@ -398,11 +449,21 @@ impl AudioOut {
 
     /// Forget everything, including the sample rate (a new channel).
     pub fn reset(&self) {
+        self.hold.store(false, Ordering::Relaxed);
         self.resume_pts.store(i64::MIN, Ordering::Relaxed);
         *self.ring() = AudioRing::new();
         self.rate.store(0, Ordering::Relaxed);
         self.clock.publish(None, Instant::now());
         self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Freeze the clock (pause, or the gap while a seek reopens the stream).
+    pub fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::Relaxed);
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
     }
 
     /// Device side: fill `out` and publish the clock. Silence while filling.
@@ -412,6 +473,10 @@ impl AudioOut {
     /// sound returned — felt like slowing down and catching up). New audio is skipped up
     /// to the freewheel point so the timeline does not jump backward either.
     pub fn pull(&self, out: &mut [f32], now: Instant) {
+        if self.hold.load(Ordering::Relaxed) {
+            out.fill(0.0);
+            return;
+        }
         let explicit = match self.resume_pts.load(Ordering::Relaxed) {
             i64::MIN => None,
             p => Some(p),
@@ -806,6 +871,20 @@ mod tests {
     }
 
     #[test]
+    fn paced_audio_keeps_the_beginning_of_a_burst() {
+        let mut r = AudioRing::new();
+        r.push_keeping(&pcm(5_000_000, 2_000, 0.25));
+        assert!(r.level() >= Duration::from_millis(1_900));
+        let mut out = vec![0.0; 960];
+        // 2 s is already past the start threshold, so the first pull is the start.
+        assert_eq!(r.pull(&mut out), Some(5_000_000));
+        let out_live = AudioOut::new();
+        assert!(out_live.has_room());
+        out_live.push_keeping(&pcm(0, 600, 0.1));
+        assert!(!out_live.has_room());
+    }
+
+    #[test]
     fn a_restart_resumes_at_the_bridge_time() {
         let mut r = AudioRing::new();
         r.push(&pcm(1_000_000, 400, 0.1));
@@ -972,6 +1051,24 @@ mod tests {
             later.is_some_and(|p| p > during.unwrap()),
             "{during:?} -> {later:?}"
         );
+    }
+
+    #[test]
+    fn hold_outputs_silence_and_does_not_republish_the_clock() {
+        let out = AudioOut::new();
+        out.clock.set_latency(Duration::ZERO);
+        out.clock.set_period(Duration::from_millis(500));
+        out.push(&pcm(1_000_000, 400, 0.1));
+        let mut buf = vec![0.0; 960];
+        let t = Instant::now();
+        out.pull(&mut buf, t);
+        out.set_hold(true);
+        out.pull(&mut buf, t + Duration::from_secs(5));
+        assert!(buf.iter().all(|s| *s == 0.0));
+        // Still the publish from `t`, capped at the freewheel period — not a fresh one.
+        let frozen = out.clock.now(t + Duration::from_secs(5));
+        let capped = out.clock.now(t + Duration::from_millis(500));
+        assert_eq!(frozen, capped);
     }
 
     #[test]
