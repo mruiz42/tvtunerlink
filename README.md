@@ -7,7 +7,7 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
 > Inc., used here only to describe compatibility.
 
-## Features (0.1.0)
+## Features (0.1.x)
 - **Connect by IP** (or `host:port`): no network discovery needed, so it works over a
   VPN or across subnets. The address is remembered.
 - **Channel list** from the tuner, with HD and codec tags, search, and favorites (the
@@ -27,8 +27,8 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
   taken that a recording elsewhere might need.
 
-Coming next: the program guide (0.2), recording (0.3), live pause/rewind (0.4); then tuner
-status and captions.
+0.1.x is the finished watch-and-scan release. Larger ideas (program guide, recording, live
+pause/rewind, captions) are not part of this line.
 
 ## Keys
 | Key | Action |
@@ -51,9 +51,10 @@ Downloads are on the [releases page](https://github.com/mruiz42/tvtunerlink/rele
   Network** access the first time; allow it, or the app can't reach the tuner (System
   Settings → Privacy & Security → Local Network).
 - **Linux** (x86-64): unpack the `.tar.gz` and run `tvtunerlink` (its FFmpeg libraries are
-  in `lib/` beside it). Arch Linux: `tvtunerlink-bin` or `tvtunerlink-git` from the AUR.
-  Hardware decoding uses VA-API (`intel-media-driver`, `libva-mesa-driver` or
-  `libva-nvidia-driver`).
+  in `lib/` beside it). Arch Linux: `tvtunerlink-bin` or `tvtunerlink-git` from the AUR
+  (publishing `tvtunerlink-bin` needs the repo secret `AUR_SSH_KEY`; the v0.1.0 AUR push
+  failed without it — see `packaging/aur/README.md`). Hardware decoding uses VA-API
+  (`intel-media-driver`, `libva-mesa-driver` or `libva-nvidia-driver`).
 - **Windows** (x86-64): unzip and run `tvtunerlink.exe`. Windows builds are made by CI
   but **not yet tested on real hardware**; reports are welcome.
 
