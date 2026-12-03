@@ -25,6 +25,11 @@ lag behind the AUR's `pkgver`.
    of `ssh://aur@aur.archlinux.org/tvtunerlink-bin.git`; commit and push.
 
 ## tvtunerlink-git
-Same steps 3–5 in `tvtunerlink-git/` with `ssh://aur@aur.archlinux.org/tvtunerlink-git.git`.
+**Automatic:** the same workflow builds it from source in an Arch container on every
+release, and pushes only when the PKGBUILD changed beyond `pkgver`. To publish it by hand:
+Actions tab → "aur" → Run workflow → package `git`, or
+`gh workflow run aur.yml -R mruiz42/tvtunerlink -f package=git`.
+
+**By hand:** same steps 3–5 in `tvtunerlink-git/` with `ssh://aur@aur.archlinux.org/tvtunerlink-git.git`.
 Users get new commits by rebuilding (`yay -S tvtunerlink-git` or `yay -Syu --devel`), so the
 AUR copy only needs a push when dependencies or build steps change.
