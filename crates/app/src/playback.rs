@@ -311,10 +311,9 @@ impl Playback {
         let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
             return false;
         };
-        let restart = ring.jump_live();
         self.out.set_hold(false);
-        if restart {
-            self.seek_player(ring.playhead());
+        if let Some(pos) = ring.jump_live() {
+            self.seek_player(pos);
         }
         true
     }
@@ -322,6 +321,9 @@ impl Playback {
     /// Move the running player. The decoder stays up; a fresh presenter forgets the
     /// pictures from before the seek so they are not treated as a timestamp jump.
     fn seek_player(&mut self, pos: u64) {
+        // Drop the timeline we're leaving before the new presenter reads the clock.
+        // Otherwise Live keeps the rewind clock and the new pictures wait on it.
+        self.out.flush();
         if let Some(player) = self.session.as_ref().and_then(|s| s.player.as_ref()) {
             player.request_seek(pos);
             while player.frames.try_recv().is_ok() {}

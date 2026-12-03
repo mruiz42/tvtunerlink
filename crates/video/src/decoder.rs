@@ -361,6 +361,10 @@ impl VideoPipeline {
     /// presentation order. Decode errors are counted, not returned: a weak signal must
     /// not stop playback. Errors are only for broken setups (filter graph, transfer).
     pub fn push(&mut self, pkt: &ff::Packet) -> Result<Vec<Frame>, Error> {
+        // A seek that did not land on an I-frame: try this packet once. If the
+        // decoder rejects it, go back to waiting for a flagged key, instead of
+        // treating every following P-frame as part of a picture that never starts.
+        let forced = !self.seen_key && self.accept_unflagged && !pkt.is_key();
         if !self.seen_key {
             if pkt.is_key() || self.accept_unflagged {
                 self.seen_key = true;
@@ -408,7 +412,12 @@ impl VideoPipeline {
                 self.errors_since_frame = 0;
             }
         }
-        self.finish(raw)
+        let out = self.finish(raw)?;
+        if forced && out.is_empty() && self.errors_since_frame > 0 {
+            self.seen_key = false;
+            self.first_key_pts = None;
+        }
+        Ok(out)
     }
 
     /// Drop pictures still inside the decoder (a seek). `avcodec_flush_buffers`, not an

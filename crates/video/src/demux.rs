@@ -276,6 +276,9 @@ impl Demuxer {
                 return Err(ff::Error::from(flushed).into());
             }
         }
+        // A seek to the end of a growing file can set EOF on the way there. The next
+        // read has to block for new bytes, not end the broadcast.
+        self.input.clear_eof();
         for u in &mut self.unwrap {
             *u = PtsUnwrap::default();
         }

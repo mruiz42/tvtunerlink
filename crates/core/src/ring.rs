@@ -30,6 +30,9 @@ pub const MIN_FREE: u64 = 1024 * 1024 * 1024;
 /// Live playback stays this far behind the newest byte, so a tuner hiccup lands in
 /// the file instead of the audio device.
 pub const LIVE_SLACK: Duration = Duration::from_millis(1500);
+/// A keyframe older than this is not where Live opens. The readable edge is mid-GOP,
+/// and a flushed decoder cannot show a picture until an I-frame.
+const LIVE_KEY_WINDOW: Duration = Duration::from_secs(3);
 /// Reader gives up when the live edge is silent this long (and ingest wasn't stopped
 /// on purpose). Longer than the socket stall, so a slow disk doesn't look like a dead tuner.
 const READ_STALL: Duration = Duration::from_secs(8);
@@ -375,8 +378,11 @@ impl SharedRing {
         }
     }
 
-    /// Clear pause and pin to the readable live edge. `true` when the player has to seek.
-    pub fn jump_live(&self) -> bool {
+    /// Clear pause and move to the newest keyframe inside the readable edge.
+    /// `Some(offset)` when the player has to seek there. `None` when playback is
+    /// already live: the edge itself is mid-GOP, and opening there after a flush
+    /// leaves the picture where the rewind stopped.
+    pub fn jump_live(&self) -> Option<u64> {
         let mut g = self.lock();
         let tail = g.segs.back().map(|s| s.id);
         let restart = match tail {
@@ -385,17 +391,25 @@ impl SharedRing {
             None => false,
         };
         g.paused = false;
+        self.owner.paused_flag.store(false, Ordering::SeqCst);
+        if !restart {
+            self.owner.cv.notify_all();
+            return None;
+        }
         g.pinned = false;
         g.origin = Origin::Tail;
-        self.owner.paused_flag.store(false, Ordering::SeqCst);
         if let Some(tail) = tail {
             g.cursor = tail;
         }
-        g.cursor_off = g.readable_end(Instant::now());
+        let edge = g.readable_end(Instant::now());
+        let at = g.live_open(edge);
+        g.cursor_off = at;
         // The next ±10 s is from live, not from the rewind spot we just left.
-        g.reading_session = g.cursor_off;
+        // `reading` stays put until the reader actually seeks, so the file it still
+        // has open is not deleted out from under it.
+        g.reading_session = at;
         self.owner.cv.notify_all();
-        restart
+        Some(at)
     }
 
     pub fn status(&self) -> RingStatus {
@@ -843,6 +857,23 @@ impl Inner {
         };
         let byte = byte.max(floor);
         Some(self.snap_keyframe(byte, delta))
+    }
+
+    /// Newest keyframe at or before `edge`, when that picture is still recent.
+    /// Otherwise the edge itself: there is no I-frame a flushed decoder can open on.
+    fn live_open(&self, edge: u64) -> u64 {
+        let Some(key) = self.keys.iter().rev().find(|k| k.session <= edge) else {
+            return edge;
+        };
+        match (self.arrived_at(key.session), self.arrived_at(edge)) {
+            (Some(key_at), Some(edge_at))
+                if edge_at.saturating_duration_since(key_at) <= LIVE_KEY_WINDOW =>
+            {
+                key.session
+            }
+            (Some(_), Some(_)) => edge,
+            _ => key.session,
+        }
     }
 
     /// Preceding keyframe for a step back, following keyframe for a step forward.
@@ -1441,9 +1472,9 @@ mod tests {
         assert!(ring.status().pinned);
         assert_eq!(ring.status().behind, Duration::from_secs(10));
         assert!(ring.seek_by(0).is_none());
-        assert!(ring.jump_live());
+        assert!(ring.jump_live().is_some());
         assert!(ring.status().at_live);
-        assert!(!ring.jump_live());
+        assert!(ring.jump_live().is_none());
     }
 
     #[test]
@@ -1650,6 +1681,44 @@ mod tests {
             188 * 2,
             "measured from where the reader moved, not the first landing"
         );
+    }
+
+    #[test]
+    fn live_opens_on_the_latest_keyframe() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(12))
+            .unwrap();
+        assert!(ring.seek_by(-1).is_some());
+        let at = ring.jump_live().expect("back to live");
+        assert_eq!(at, 188, "the keyframe, not the byte at the live edge");
+        assert!(ring.status().at_live);
+        assert!(ring.jump_live().is_none());
+    }
+
+    #[test]
+    fn live_skips_a_keyframe_older_than_one_group() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_fill(), t0 + Duration::from_secs(20))
+            .unwrap();
+        assert!(ring.seek_by(-1).is_some());
+        let at = ring.jump_live().expect("back to live");
+        assert_eq!(at, 188 * 3, "the edge, not a keyframe from 20 s ago");
     }
 
     #[test]
