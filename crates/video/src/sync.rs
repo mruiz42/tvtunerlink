@@ -422,7 +422,9 @@ impl AudioOut {
             // resume_pts while Bridging; we stay in Audio mode on soft underruns).
             let resume = explicit.or_else(|| {
                 if ring.filling && ring.had_played {
-                    self.clock.now(now).map(|heard| heard + self.clock.delay_us())
+                    self.clock
+                        .now(now)
+                        .map(|heard| heard + self.clock.delay_us())
                 } else {
                     None
                 }
@@ -436,8 +438,7 @@ impl AudioOut {
                 // Refresh an extrapolated publish so the freewheel period does not expire
                 // mid-gap.
                 if let Some(heard) = self.clock.now(now) {
-                    self.clock
-                        .publish(Some(heard + self.clock.delay_us()), now);
+                    self.clock.publish(Some(heard + self.clock.delay_us()), now);
                 }
             }
             None => self.clock.publish(None, now),
@@ -967,7 +968,10 @@ mod tests {
         assert!(during.is_some(), "clock must not clear on underrun");
         // Still advancing (freewheel refresh), not stuck at the underrun instant.
         let later = out.clock.now(t + Duration::from_millis(700));
-        assert!(later.is_some_and(|p| p > during.unwrap()), "{during:?} -> {later:?}");
+        assert!(
+            later.is_some_and(|p| p > during.unwrap()),
+            "{during:?} -> {later:?}"
+        );
     }
 
     #[test]
