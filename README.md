@@ -10,13 +10,13 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 ## Features (0.3)
 - **Controls** under the picture are icons, with a pill that says **Live** or how far
   behind you are (`Behind 1:05`). Pause, ±10 seconds, Live, record, channel up/down,
-  back, mute, full screen, the guide, and settings are on that bar. The audio track
-  menu and volume slider stay.
+  back, mute, full screen, and settings are on that bar. The audio track menu and
+  volume slider stay.
 - **What's on** sits above the bar: the current program, its times, how far through it
   you are, and what's next. It collapses, and that choice is remembered.
-- **Guide grid**: every channel against the clock, from about 30 minutes ago through
-  the next two hours, with a line at now. Click a program to select the channel; the
-  mark on it schedules a recording. Finished recordings play from the list under the grid.
+- **Guide** sits next to Favorites. It widens the channel list and shows what's on
+  now and what's next for every channel, with a mark to schedule either one.
+  Finished recordings play from the list at the bottom of that list.
 - **While recording**: the channel row (and the record icon, when that channel is on
   screen) shows a red dot. Closing the window asks before it stops the capture and
   keeps the file saved so far.

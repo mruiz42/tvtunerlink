@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Rect, RichText, Sense, Stroke,
-    pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, Key, Layout, Rect, RichText, Sense, Stroke, vec2,
 };
 
 use device::{Channel, Device, Discover};
@@ -51,13 +50,9 @@ const AUDIO_DELAY_RANGE: std::ops::RangeInclusive<i32> = -500..=500;
 const PANELS_LINGER: Duration = Duration::from_secs(3);
 /// The record dot, on a channel row and on the record control.
 const REC_DOT: Color32 = Color32::from_rgb(220, 48, 48);
-/// Guide grid: half an hour back, two hours ahead, columns of 30 minutes.
-const GUIDE_BACK: i64 = 30 * 60;
-const GUIDE_AHEAD: i64 = 2 * 60 * 60;
-const GUIDE_STEP: i64 = 30 * 60;
-const GUIDE_NAME_W: f32 = 156.0;
-const GUIDE_ROW_H: f32 = 40.0;
-const GUIDE_HALF_HOUR: f32 = 148.0;
+/// Channel list row, and the taller row when Guide is open.
+const LIST_ROW: f32 = 30.0;
+const GUIDE_LIST_ROW: f32 = 76.0;
 
 pub struct Screenshot {
     pub path: PathBuf,
@@ -712,9 +707,6 @@ impl App {
                         let on = !self.fullscreen;
                         self.set_fullscreen(&ctx, on);
                     }
-                    if icons::button(ui, true, "Guide", Icon::Guide, None).clicked() {
-                        self.guide_open = true;
-                    }
                     if icons::button(ui, true, "Settings", Icon::Settings, None).clicked() {
                         self.settings_open = true;
                     }
@@ -776,96 +768,6 @@ impl App {
                     name: ch.name.clone(),
                 })
         })
-    }
-
-    fn guide_rows(&self, start: i64, end: i64) -> Vec<GuideRow> {
-        let recording = self.dvr.recording_titles();
-        self.list
-            .visible()
-            .map(|c| GuideRow {
-                number: c.guide_number.clone(),
-                name: c.guide_name.clone(),
-                recording: recording.iter().any(|(n, _)| n == &c.guide_number),
-                cells: self
-                    .dvr
-                    .programs_between(&c.guide_number, start, end)
-                    .into_iter()
-                    .map(|p| (p.title.clone(), p.start, p.stop))
-                    .collect(),
-            })
-            .collect()
-    }
-
-    fn guide_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.guide_open;
-        let mut weekly = self.record_weekly;
-        let mut intent = GuideIntent::default();
-        let now_unix = crate::ingest::unix_now();
-        let win_start = now_unix - GUIDE_BACK;
-        let win_end = now_unix + GUIDE_AHEAD;
-        let rows = self.guide_rows(win_start, win_end);
-        let err = self.dvr.guide_error().map(str::to_string);
-        let slots: Vec<SlotRow> = self
-            .dvr
-            .slots()
-            .iter()
-            .map(|s| SlotRow {
-                number: s.guide_number.clone(),
-                title: s.title.clone(),
-                state: s.state,
-                path: s.path.clone(),
-                start: s.start,
-                error: s.error.clone(),
-            })
-            .collect();
-        let selected = self.selected.clone();
-        let screen = ctx.content_rect().size();
-        egui::Window::new("Guide")
-            .open(&mut open)
-            .default_size(vec2(screen.x * 0.92, screen.y * 0.74))
-            .min_size(vec2(640.0, 380.0))
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                paint_guide(
-                    ui,
-                    &GuideView {
-                        err: err.as_deref(),
-                        rows: &rows,
-                        slots: &slots,
-                        selected: selected.as_deref(),
-                        win_start,
-                        win_end,
-                        now: now_unix,
-                    },
-                    &mut weekly,
-                    &mut intent,
-                );
-            });
-        self.guide_open = open;
-        self.record_weekly = weekly;
-        if let Some(n) = intent.play_channel {
-            self.play(&n);
-        } else if let Some(n) = intent.select {
-            self.select(&n);
-        }
-        if let Some((num, title, start, stop)) = intent.schedule {
-            match self
-                .dvr
-                .schedule(&num, &title, start, stop, self.record_weekly)
-            {
-                Ok(()) => self.toast(format!("Scheduled {title}")),
-                Err(e) => self.toast(e),
-            }
-        }
-        if let Some((path, title)) = intent.play_file
-            && let Err(e) =
-                self.playback
-                    .play_file(std::path::Path::new(&path), &title, Instant::now())
-        {
-            self.toast(format!("Can't play {title}: {e}"));
-        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1045,7 +947,8 @@ impl App {
         });
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
+    /// `guide_on` is the toggle. The returned value is what it should be next frame.
+    fn sidebar(&mut self, ui: &mut egui::Ui, guide_on: bool, show_guide: bool) -> bool {
         let ctx = ui.ctx().clone();
         ui.add_space(6.0);
         let mut search = self.list.search().to_string();
@@ -1058,6 +961,7 @@ impl App {
         if r.changed() {
             self.list.set_search(&search);
         }
+        let mut guide = guide_on;
         ui.horizontal(|ui| {
             let mut fav = self.list.favorites_only();
             if ui
@@ -1068,6 +972,8 @@ impl App {
                 self.list.set_favorites_only(fav);
                 self.settings.favorites_only = fav;
             }
+            ui.toggle_value(&mut guide, "Guide")
+                .on_hover_text("Widen the list and show what's on now and what's next");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -1080,127 +986,154 @@ impl App {
                 );
             });
         });
+        if show_guide {
+            if let Some(err) = self.dvr.guide_error() {
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(235, 110, 100)),
+                );
+            }
+            ui.checkbox(&mut self.record_weekly, "Every week")
+                .on_hover_text("The next recording you add repeats seven days later");
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         ui.separator();
         if self.lineup_job.is_some() && self.list.len_all() == 0 {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Loading channels…");
             });
-            return;
+            return guide;
         }
         if let Some(e) = self.lineup_error.clone() {
             ui.label(RichText::new(e).color(Color32::from_rgb(235, 110, 100)));
             if ui.button("Retry").clicked() {
                 self.reload_lineup(&ctx);
             }
-            return;
+            return guide;
         }
         if self.list.len_all() == 0 {
             ui.label("This tuner has no channels. Scan channels in Settings.");
-            return;
+            return guide;
         }
         if self.list.visible_len() == 0 {
             ui.label(RichText::new("No channels match.").weak());
-            return;
+            return guide;
         }
         let mut clicked: Option<String> = None;
         let mut double: Option<String> = None;
         let mut star: Option<String> = None;
-        let row_h = 30.0;
+        let mut schedule: Option<(String, String, i64, i64)> = None;
+        let row_h = if show_guide { GUIDE_LIST_ROW } else { LIST_ROW };
         let rows: Vec<Channel> = self.list.visible().cloned().collect();
+        let now_unix = crate::ingest::unix_now();
+        let listings: Vec<(Option<Snap>, Option<Snap>)> = rows
+            .iter()
+            .map(|c| {
+                if !show_guide {
+                    return (None, None);
+                }
+                let now_p = self.dvr.on_now(&c.guide_number).map(Snap::from_program);
+                let after = now_p.as_ref().map(|p| p.stop).unwrap_or(now_unix);
+                let next_p = self
+                    .dvr
+                    .next_after(&c.guide_number, after)
+                    .map(Snap::from_program);
+                (now_p, next_p)
+            })
+            .collect();
+        let recording: Vec<bool> = rows
+            .iter()
+            .map(|c| self.dvr.is_recording(&c.guide_number))
+            .collect();
+        let compact: Vec<String> = rows
+            .iter()
+            .map(|c| {
+                self.dvr
+                    .on_now_title(&c.guide_number)
+                    .map(|t| format!("{}  ·  {t}", c.guide_name))
+                    .unwrap_or_else(|| c.guide_name.clone())
+            })
+            .collect();
+        let slots: Vec<SlotRow> = if show_guide {
+            self.dvr
+                .slots()
+                .iter()
+                .map(|s| SlotRow {
+                    number: s.guide_number.clone(),
+                    title: s.title.clone(),
+                    state: s.state,
+                    path: s.path.clone(),
+                    start: s.start,
+                    error: s.error.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let scroll = std::mem::take(&mut self.scroll_to_selected);
+        let reserve = if show_guide { 150.0 } else { 0.0 };
+        let list_h = (ui.available_height() - reserve).max(80.0);
         egui::ScrollArea::vertical()
+            .max_height(list_h)
             .auto_shrink([false, false])
             .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for c in &rows[range] {
-                    let selected = self.selected.as_deref() == Some(c.guide_number.as_str());
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let visuals = ui.visuals();
-                    if selected {
-                        ui.painter()
-                            .rect_filled(rect, 4.0, visuals.selection.bg_fill);
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
-                    }
-                    let drm = c.is_drm();
-                    let text_color = if drm {
-                        visuals.weak_text_color()
-                    } else {
-                        visuals.strong_text_color()
-                    };
-                    let mut row = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect.shrink2(vec2(6.0, 0.0)))
-                            .layout(Layout::left_to_right(Align::Center)),
+                let start = range.start;
+                for (i, c) in rows[start..range.end].iter().enumerate() {
+                    let index = start + i;
+                    let hits = draw_channel_row(
+                        ui,
+                        &ChannelDraw {
+                            channel: c,
+                            selected: self.selected.as_deref() == Some(c.guide_number.as_str()),
+                            recording: recording[index],
+                            show_guide,
+                            compact_title: &compact[index],
+                            now: listings[index].0.as_ref(),
+                            next: listings[index].1.as_ref(),
+                            now_unix,
+                            row_h,
+                            scroll,
+                        },
                     );
-                    row.add_sized(
-                        [52.0, row_h],
-                        egui::Label::new(
-                            RichText::new(&c.guide_number).monospace().color(text_color),
-                        )
-                        .selectable(false),
-                    );
-                    if self.dvr.is_recording(&c.guide_number) {
-                        let (dot, resp) =
-                            row.allocate_exact_size(vec2(14.0, row_h), Sense::hover());
-                        row.painter().circle_filled(dot.center(), 4.0, REC_DOT);
-                        resp.on_hover_text("Recording");
-                    }
-                    let title = self
-                        .dvr
-                        .on_now_title(&c.guide_number)
-                        .map(|t| format!("{}  ·  {t}", c.guide_name))
-                        .unwrap_or_else(|| c.guide_name.clone());
-                    row.add(
-                        egui::Label::new(RichText::new(title).color(text_color))
-                            .selectable(false)
-                            .truncate(),
-                    );
-                    row.with_layout(Layout::right_to_left(Align::Center), |row| {
-                        let fav = c.is_favorite();
-                        let star_text = RichText::new(if fav { "★" } else { "☆" }).color(if fav {
-                            Color32::from_rgb(250, 200, 60)
-                        } else {
-                            row.visuals().weak_text_color()
-                        });
-                        if row
-                            .add(egui::Button::new(star_text).frame(false))
-                            .on_hover_text(if fav {
-                                "Remove from favorites"
-                            } else {
-                                "Add to favorites"
-                            })
-                            .clicked()
-                        {
-                            star = Some(c.guide_number.clone());
-                        }
-                        for tag in tags(c) {
-                            row.label(RichText::new(tag).small().weak());
-                        }
-                    });
-                    if drm {
-                        resp.clone()
-                            .on_hover_text("Copy-protected: can't be played");
-                    }
-                    if resp.double_clicked() {
+                    if hits.star {
+                        star = Some(c.guide_number.clone());
+                    } else if let Some((title, start, stop)) = hits.schedule {
+                        schedule = Some((c.guide_number.clone(), title, start, stop));
+                    } else if hits.double {
                         double = Some(c.guide_number.clone());
-                    } else if resp.clicked() {
+                    } else if hits.clicked {
                         clicked = Some(c.guide_number.clone());
-                    }
-                    if selected && scroll {
-                        resp.scroll_to_me(Some(Align::Center));
                     }
                 }
             });
+        let mut play_file = None;
+        if show_guide {
+            play_file = saved_recordings(ui, &slots);
+        }
         if let Some(n) = star {
             self.toggle_favorite(&ctx, &n);
+        } else if let Some((num, title, start, stop)) = schedule {
+            match self
+                .dvr
+                .schedule(&num, &title, start, stop, self.record_weekly)
+            {
+                Ok(()) => self.toast(format!("Scheduled {title}")),
+                Err(e) => self.toast(e),
+            }
         } else if let Some(n) = double {
             self.play(&n);
         } else if let Some(n) = clicked {
             self.select(&n);
+        } else if let Some((path, title)) = play_file
+            && let Err(e) =
+                self.playback
+                    .play_file(std::path::Path::new(&path), &title, Instant::now())
+        {
+            self.toast(format!("Can't play {title}: {e}"));
         }
+        guide
     }
 
     fn video_area(&mut self, ui: &mut egui::Ui) {
@@ -1417,13 +1350,6 @@ fn tags(c: &Channel) -> Vec<String> {
     t
 }
 
-struct GuideRow {
-    number: String,
-    name: String,
-    recording: bool,
-    cells: Vec<(String, i64, i64)>,
-}
-
 struct SlotRow {
     number: String,
     title: String,
@@ -1433,12 +1359,253 @@ struct SlotRow {
     error: Option<String>,
 }
 
-#[derive(Default)]
-struct GuideIntent {
-    select: Option<String>,
-    play_channel: Option<String>,
-    schedule: Option<(String, String, i64, i64)>,
-    play_file: Option<(String, String)>,
+struct Snap {
+    title: String,
+    start: i64,
+    stop: i64,
+}
+
+impl Snap {
+    fn from_program(p: &device::Program) -> Self {
+        Self {
+            title: p.title.clone(),
+            start: p.start,
+            stop: p.stop,
+        }
+    }
+}
+
+struct ChannelDraw<'a> {
+    channel: &'a Channel,
+    selected: bool,
+    recording: bool,
+    show_guide: bool,
+    compact_title: &'a str,
+    now: Option<&'a Snap>,
+    next: Option<&'a Snap>,
+    now_unix: i64,
+    row_h: f32,
+    scroll: bool,
+}
+
+struct RowHits {
+    star: bool,
+    clicked: bool,
+    double: bool,
+    schedule: Option<(String, i64, i64)>,
+}
+
+fn draw_channel_row(ui: &mut egui::Ui, row: &ChannelDraw<'_>) -> RowHits {
+    let c = row.channel;
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), row.row_h), Sense::click());
+    let visuals = ui.visuals();
+    if row.selected {
+        ui.painter()
+            .rect_filled(rect, 4.0, visuals.selection.bg_fill);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let drm = c.is_drm();
+    let text_color = if drm {
+        visuals.weak_text_color()
+    } else {
+        visuals.strong_text_color()
+    };
+    let mut hits = RowHits {
+        star: false,
+        clicked: resp.clicked() && !resp.double_clicked(),
+        double: resp.double_clicked(),
+        schedule: None,
+    };
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(6.0, 1.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    body.horizontal(|line| {
+        line.add_sized(
+            [52.0, 22.0],
+            egui::Label::new(RichText::new(&c.guide_number).monospace().color(text_color))
+                .selectable(false),
+        );
+        if row.recording {
+            let (dot, dot_resp) = line.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
+            line.painter().circle_filled(dot.center(), 4.0, REC_DOT);
+            dot_resp.on_hover_text("Recording");
+        }
+        let name = if row.show_guide {
+            c.guide_name.as_str()
+        } else {
+            row.compact_title
+        };
+        line.add(
+            egui::Label::new(RichText::new(name).color(text_color))
+                .selectable(false)
+                .truncate(),
+        );
+        line.with_layout(Layout::right_to_left(Align::Center), |line| {
+            let fav = c.is_favorite();
+            let star_text = RichText::new(if fav { "★" } else { "☆" }).color(if fav {
+                Color32::from_rgb(250, 200, 60)
+            } else {
+                line.visuals().weak_text_color()
+            });
+            if line
+                .add(egui::Button::new(star_text).frame(false))
+                .on_hover_text(if fav {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                })
+                .clicked()
+            {
+                hits.star = true;
+            }
+            for tag in tags(c) {
+                line.label(RichText::new(tag).small().weak());
+            }
+        });
+    });
+    if row.show_guide {
+        if row.now.is_none() && row.next.is_none() {
+            body.label(
+                RichText::new("The guide has nothing for this channel.")
+                    .small()
+                    .weak(),
+            );
+        } else {
+            if let Some(hit) = program_line(&mut body, "Now", row.now, true, row.now_unix) {
+                hits.schedule = Some(hit);
+            }
+            if hits.schedule.is_none()
+                && let Some(hit) = program_line(&mut body, "Next", row.next, false, row.now_unix)
+            {
+                hits.schedule = Some(hit);
+            }
+        }
+    }
+    let resp = if drm {
+        resp.on_hover_text("Copy-protected: can't be played")
+    } else {
+        resp
+    };
+    if row.selected && row.scroll {
+        resp.scroll_to_me(Some(Align::Center));
+    }
+    hits
+}
+
+/// One programme on a guide row. The mark schedules it.
+fn program_line(
+    ui: &mut egui::Ui,
+    kind: &str,
+    program: Option<&Snap>,
+    bar: bool,
+    now_unix: i64,
+) -> Option<(String, i64, i64)> {
+    let mut scheduled = None;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [36.0, 18.0],
+            egui::Label::new(RichText::new(kind).small().weak()),
+        );
+        let Some(program) = program else {
+            ui.label(RichText::new("—").small().weak());
+            return;
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if record_mark(ui).clicked() {
+                scheduled = Some((program.title.clone(), program.start, program.stop));
+            }
+            if bar {
+                mini_bar(
+                    ui,
+                    dvr::program_progress(program.start, program.stop, now_unix),
+                );
+            }
+            let when = if bar {
+                format!(
+                    "{} – {}",
+                    dvr::format_clock(program.start),
+                    dvr::format_clock(program.stop)
+                )
+            } else {
+                dvr::format_clock(program.start)
+            };
+            ui.label(RichText::new(when).small().weak());
+            ui.add(egui::Label::new(RichText::new(&program.title).small()).truncate())
+                .on_hover_text(&program.title);
+        });
+    });
+    scheduled
+}
+
+fn record_mark(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    ui.painter().circle_stroke(
+        rect.center(),
+        5.5,
+        Stroke::new(1.6, Color32::from_rgb(220, 70, 70)),
+    );
+    resp.on_hover_text("Record this")
+}
+
+fn mini_bar(ui: &mut egui::Ui, frac: f32) {
+    let (bar, _) = ui.allocate_exact_size(vec2(64.0, 10.0), Sense::hover());
+    let track = Rect::from_center_size(bar.center(), vec2(64.0, 5.0));
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(28));
+    let mut fill = track;
+    fill.max.x = track.min.x + track.width() * frac.clamp(0.0, 1.0);
+    if fill.width() > 0.5 {
+        ui.painter()
+            .rect_filled(fill, CornerRadius::same(2), Color32::from_rgb(90, 160, 235));
+    }
+}
+
+fn saved_recordings(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<(String, String)> {
+    let mut play = None;
+    ui.separator();
+    ui.label(RichText::new("Recordings").strong());
+    if slots.is_empty() {
+        ui.label(RichText::new("Nothing scheduled.").small().weak());
+        return None;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("saved-recordings")
+        .max_height(110.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for slot in slots {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  {}", slot.number, slot.title)).small());
+                    ui.label(
+                        RichText::new(format!(
+                            "{:?}  {}",
+                            slot.state,
+                            dvr::format_when(slot.start)
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    if slot.path.is_some()
+                        && matches!(
+                            slot.state,
+                            device::RecState::Done | device::RecState::Missed
+                        )
+                        && ui.button("Play").clicked()
+                    {
+                        play = Some((slot.path.clone().unwrap_or_default(), slot.title.clone()));
+                    }
+                });
+                if let Some(err) = &slot.error {
+                    ui.label(RichText::new(err).small().weak());
+                }
+            }
+        });
+    play
 }
 
 fn status_pill(ui: &mut egui::Ui, t: &crate::playback::Transport) {
@@ -1470,244 +1637,6 @@ fn status_pill(ui: &mut egui::Ui, t: &crate::playback::Transport) {
             let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 4.5, dot);
             ui.label(text);
-        });
-}
-
-#[derive(Clone, Copy)]
-struct GuideView<'a> {
-    err: Option<&'a str>,
-    rows: &'a [GuideRow],
-    slots: &'a [SlotRow],
-    selected: Option<&'a str>,
-    win_start: i64,
-    win_end: i64,
-    now: i64,
-}
-
-fn paint_guide(
-    ui: &mut egui::Ui,
-    view: &GuideView<'_>,
-    weekly: &mut bool,
-    intent: &mut GuideIntent,
-) {
-    let GuideView {
-        err,
-        rows,
-        slots,
-        selected,
-        win_start,
-        win_end,
-        now,
-    } = *view;
-    if let Some(err) = err {
-        ui.label(
-            RichText::new(err)
-                .small()
-                .color(Color32::from_rgb(235, 110, 100)),
-        );
-    }
-    ui.checkbox(weekly, "Every week")
-        .on_hover_text("The next recording you add repeats seven days later");
-    ui.label(
-        RichText::new(
-            "Click a program to select that channel. The mark on a program schedules it. \
-             Double-click plays the channel. Recordings run only while tvtunerlink is open.",
-        )
-        .small()
-        .weak(),
-    );
-    ui.separator();
-    let span = (win_end - win_start).max(1) as f32;
-    let timeline_w = span / GUIDE_STEP as f32 * GUIDE_HALF_HOUR;
-    let grid_h = (ui.available_height() - 150.0).max(160.0);
-    egui::ScrollArea::both()
-        .max_height(grid_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if rows.is_empty() {
-                ui.label("No channels to show.");
-                return;
-            }
-            let (head, _) =
-                ui.allocate_exact_size(vec2(GUIDE_NAME_W + timeline_w, 22.0), Sense::hover());
-            let mut tick = win_start - win_start.rem_euclid(GUIDE_STEP);
-            if tick < win_start {
-                tick += GUIDE_STEP;
-            }
-            while tick < win_end {
-                let x = head.min.x + GUIDE_NAME_W + (tick - win_start) as f32 / span * timeline_w;
-                ui.painter().text(
-                    pos2(x + 4.0, head.center().y),
-                    Align2::LEFT_CENTER,
-                    dvr::format_clock(tick),
-                    FontId::proportional(12.0),
-                    ui.visuals().weak_text_color(),
-                );
-                tick += GUIDE_STEP;
-            }
-            for row in rows {
-                let (rect, _) = ui.allocate_exact_size(
-                    vec2(GUIDE_NAME_W + timeline_w, GUIDE_ROW_H),
-                    Sense::hover(),
-                );
-                let name = Rect::from_min_size(rect.min, vec2(GUIDE_NAME_W - 4.0, GUIDE_ROW_H));
-                let timeline = Rect::from_min_size(
-                    pos2(rect.min.x + GUIDE_NAME_W, rect.min.y),
-                    vec2(timeline_w, GUIDE_ROW_H),
-                );
-                let name_resp = ui.interact(
-                    name,
-                    ui.scope_id().with(("gname", &row.number)),
-                    Sense::click(),
-                );
-                if selected == Some(row.number.as_str()) || name_resp.hovered() {
-                    ui.painter().rect_filled(
-                        name,
-                        CornerRadius::same(4),
-                        if selected == Some(row.number.as_str()) {
-                            ui.visuals().selection.bg_fill
-                        } else {
-                            ui.visuals().widgets.hovered.weak_bg_fill
-                        },
-                    );
-                }
-                let label = format!("{}  {}", row.number, row.name);
-                let name_clip = Rect::from_min_max(
-                    name.left_top(),
-                    pos2(
-                        name.right() - if row.recording { 18.0 } else { 4.0 },
-                        name.bottom(),
-                    ),
-                );
-                ui.painter().with_clip_rect(name_clip).text(
-                    name.left_center() + vec2(6.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(13.0),
-                    ui.visuals().text_color(),
-                );
-                if row.recording {
-                    ui.painter().circle_filled(
-                        pos2(name.right() - 10.0, name.center().y),
-                        4.0,
-                        REC_DOT,
-                    );
-                }
-                if name_resp.double_clicked() {
-                    intent.play_channel = Some(row.number.clone());
-                } else if name_resp.clicked() {
-                    intent.select = Some(row.number.clone());
-                }
-                for (title, start, stop) in &row.cells {
-                    let x0 = ((*start).max(win_start) - win_start) as f32 / span * timeline_w;
-                    let x1 = ((*stop).min(win_end) - win_start) as f32 / span * timeline_w;
-                    if x1 - x0 < 6.0 {
-                        continue;
-                    }
-                    let cell = Rect::from_min_max(
-                        pos2(timeline.min.x + x0 + 1.0, timeline.min.y + 4.0),
-                        pos2(timeline.min.x + x1 - 2.0, timeline.max.y - 4.0),
-                    );
-                    let resp = ui.interact(
-                        cell,
-                        ui.scope_id().with(("gcell", &row.number, *start)),
-                        Sense::click(),
-                    );
-                    let on_now = *start <= now && now < *stop;
-                    let fill = if resp.hovered() {
-                        Color32::from_rgb(62, 104, 160)
-                    } else if on_now {
-                        Color32::from_rgb(48, 86, 140)
-                    } else {
-                        Color32::from_rgb(36, 64, 102)
-                    };
-                    ui.painter().rect_filled(cell, CornerRadius::same(4), fill);
-                    let galley = ui.painter().layout_no_wrap(
-                        title.clone(),
-                        FontId::proportional(13.0),
-                        Color32::WHITE,
-                    );
-                    let text_pos = cell.left_center() + vec2(6.0, -galley.size().y / 2.0);
-                    ui.painter().with_clip_rect(cell.shrink(4.0)).galley(
-                        text_pos,
-                        galley,
-                        Color32::WHITE,
-                    );
-                    if cell.width() >= 22.0 {
-                        let mark = Rect::from_center_size(
-                            pos2(cell.right() - 12.0, cell.center().y),
-                            vec2(18.0, 18.0),
-                        );
-                        let mark_resp = ui.interact(
-                            mark,
-                            ui.scope_id().with(("grec", &row.number, *start)),
-                            Sense::click(),
-                        );
-                        icons::paint_icon(
-                            ui.painter(),
-                            mark,
-                            Color32::from_rgb(235, 90, 90),
-                            Icon::Record { on: false },
-                        );
-                        if mark_resp.hovered() {
-                            mark_resp.clone().on_hover_text("Record this");
-                        }
-                        if mark_resp.clicked() {
-                            intent.schedule =
-                                Some((row.number.clone(), title.clone(), *start, *stop));
-                            intent.select = Some(row.number.clone());
-                        }
-                    }
-                    if resp.double_clicked() {
-                        intent.play_channel = Some(row.number.clone());
-                    } else if resp.clicked() {
-                        intent.select = Some(row.number.clone());
-                    }
-                }
-                let nx = timeline.min.x + (now - win_start) as f32 / span * timeline_w;
-                ui.painter().vline(
-                    nx,
-                    timeline.y_range(),
-                    Stroke::new(1.5, Color32::from_rgb(235, 70, 70)),
-                );
-            }
-        });
-    ui.separator();
-    ui.label(RichText::new("Recordings").strong());
-    if slots.is_empty() {
-        ui.label(RichText::new("Nothing scheduled.").weak());
-    }
-    egui::ScrollArea::vertical()
-        .max_height(120.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for slot in slots {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  {}", slot.number, slot.title)).small());
-                    ui.label(
-                        RichText::new(format!(
-                            "{:?}  {}",
-                            slot.state,
-                            dvr::format_when(slot.start)
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                    if slot.path.is_some()
-                        && matches!(
-                            slot.state,
-                            device::RecState::Done | device::RecState::Missed
-                        )
-                        && ui.button("Play").clicked()
-                    {
-                        intent.play_file =
-                            Some((slot.path.clone().unwrap_or_default(), slot.title.clone()));
-                    }
-                });
-                if let Some(err) = &slot.error {
-                    ui.label(RichText::new(err).small().weak());
-                }
-            }
         });
 }
 
@@ -1762,10 +1691,26 @@ impl eframe::App for App {
                 self.controls(ui);
                 ui.add_space(4.0);
             });
-            egui::Panel::left("channels")
+            let mut guide = self.guide_open;
+            let shown = guide;
+            let mut chosen = shown;
+            let collapsed = egui::Panel::left("channels")
                 .resizable(true)
                 .default_size(300.0)
-                .show(ui, |ui| self.sidebar(ui));
+                .min_size(220.0)
+                .max_size(440.0);
+            let expanded = egui::Panel::left("channels-guide")
+                .resizable(true)
+                .default_size(680.0)
+                .min_size(280.0)
+                .max_size(1200.0);
+            egui::Panel::show_switched(ui, &mut guide, collapsed, expanded, |ui, show_guide| {
+                chosen = self.sidebar(ui, shown, show_guide);
+            });
+            if chosen != shown {
+                guide = chosen;
+            }
+            self.guide_open = guide;
         }
         let video = egui::CentralPanel::no_frame()
             .show(ui, |ui| {
@@ -1778,7 +1723,6 @@ impl eframe::App for App {
             self.set_fullscreen(&ctx, on);
         }
         self.settings_window(&ctx);
-        self.guide_window(&ctx);
         let mut scan_actions = self.scan.update(&ctx, now);
         scan_actions.extend(self.scan.ui(&ctx, now));
         for a in scan_actions {

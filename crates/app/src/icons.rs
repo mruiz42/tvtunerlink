@@ -2,7 +2,7 @@
 //! shapes, and the words stay as hover text.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
+    self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2,
 };
 
 /// Hit target for a control. Larger than the old text buttons.
@@ -29,7 +29,6 @@ pub enum Icon {
     Fullscreen,
     ExitFullscreen,
     Settings,
-    Guide,
     ChevronUp,
     ChevronDown,
 }
@@ -114,7 +113,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, color: Color32, icon: Ico
         Icon::Fullscreen => corners(painter, r, color, false),
         Icon::ExitFullscreen => corners(painter, r, color, true),
         Icon::Settings => gear(painter, r, color),
-        Icon::Guide => grid(painter, r, color),
         Icon::ChevronUp => chevron(painter, r.shrink(1.0), color, false),
         Icon::ChevronDown => chevron(painter, r.shrink(1.0), color, true),
     }
@@ -243,26 +241,5 @@ fn gear(painter: &egui::Painter, r: Rect, color: Color32) {
         let a = i as f32 * std::f32::consts::TAU / 8.0;
         let d = vec2(a.cos(), a.sin());
         painter.line_segment([c + d * radius * 0.52, c + d * radius * 0.92], stroke);
-    }
-}
-
-fn grid(painter: &egui::Painter, r: Rect, color: Color32) {
-    let gap = 2.0;
-    let w = (r.width() - gap) / 2.0;
-    let h = (r.height() - gap) / 2.0;
-    let stroke = Stroke::new(1.4, color);
-    for iy in 0..2 {
-        for ix in 0..2 {
-            let min = pos2(
-                r.left() + ix as f32 * (w + gap),
-                r.top() + iy as f32 * (h + gap),
-            );
-            painter.rect_stroke(
-                Rect::from_min_size(min, vec2(w, h)),
-                CornerRadius::same(1),
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
     }
 }

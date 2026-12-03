@@ -2,8 +2,8 @@
 
 ## 0.3.0 (Unreleased)
 
-The picture controls, a now-playing strip, and a channel grid. Recordings that are
-already running ask before the window closes.
+The picture controls, a now-playing strip, and a guide in the channel list. Recordings
+that are already running ask before the window closes.
 
 - **Controls**: the bar under the picture is icon buttons (36×36) with the old words
   as hover text. The keys are unchanged. A pill shows **Live** (green) or **Behind
@@ -12,10 +12,9 @@ already running ask before the window closes.
 - **What's on**: a strip above the bar shows the current program, its clock times, a
   bar through the show, and the next title. A chevron collapses it; that choice is
   remembered. With no listing it says the guide has nothing for this channel.
-- **Guide**: the Guide button is an icon on the control bar. It opens a channel-by-time
-  grid on the picture (about 30 minutes back through the next two hours, with a line
-  at now). Click a cell to select that channel; the mark on a cell schedules it.
-  Finished recordings still play from the list at the bottom of the grid.
+- **Guide**: next to Favorites. It widens the channel list and shows what's on now
+  and what's next. The mark on a program schedules it. Finished recordings still
+  play from the list at the bottom.
 - **Recording**: a red dot sits on the channel being recorded, in the list and on the
   record icon while that channel is on screen. Closing the window during a recording
   asks first. Quitting stops the capture, syncs the partial file, and marks the slot

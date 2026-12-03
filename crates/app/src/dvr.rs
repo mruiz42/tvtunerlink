@@ -126,16 +126,6 @@ impl Dvr {
             .find(|p| p.start >= after)
     }
 
-    /// Programmes overlapping `[start, end)` for one channel.
-    pub fn programs_between<'a>(
-        &'a self,
-        guide_number: &str,
-        start: i64,
-        end: i64,
-    ) -> Vec<&'a Program> {
-        self.guide.covering(guide_number, start, end)
-    }
-
     /// A slot for this guide number is capturing right now.
     pub fn is_recording(&self, guide_number: &str) -> bool {
         self.slots
