@@ -184,7 +184,86 @@ impl Player {
         let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
         let o = opts.clone();
         threads.push(spawn("tv-demux", move || {
-            demux_loop(reader, audio, pkt_tx, setup_tx, ev, c, tr, o, net_error)
+            demux_loop(
+                reader, audio, pkt_tx, setup_tx, ev, c, tr, o, net_error, None,
+            )
+        }));
+
+        let c = cancel.clone();
+        let discarded = Arc::new(AtomicU64::new(0));
+        let d = discarded.clone();
+        threads.push(spawn("tv-video", move || {
+            video_loop(setup_rx, pkt_rx, frame_tx, ev_tx, c, opts, d)
+        }));
+        Self {
+            discarded,
+            cancel,
+            track_req,
+            threads,
+            frames,
+            events,
+        }
+    }
+
+    /// Play a source that can block between packets (the rewind ring). `open` is called
+    /// once the stream isn't paused, and receives the cancel flag the reader must watch.
+    /// `paused` is polled between packets: while set, nothing is read, so the ring can
+    /// grow behind the playhead.
+    pub fn start_shift<F>(
+        open: F,
+        paused: Arc<AtomicBool>,
+        audio: Arc<AudioOut>,
+        opts: PlayerOpts,
+    ) -> Self
+    where
+        F: FnOnce(Arc<AtomicBool>) -> io::Result<Box<dyn Read + Send>> + Send + 'static,
+    {
+        crate::init();
+        audio.reset();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let track_req = Arc::new(AtomicUsize::new(NO_REQUEST));
+        let (ev_tx, events) = channel();
+        let (pkt_tx, pkt_rx) = sync_channel::<ff::Packet>(VIDEO_QUEUE);
+        let (frame_tx, frames) = sync_channel::<Frame>(FRAME_QUEUE);
+        let (setup_tx, setup_rx) = channel::<(Codec, Option<ff::codec::Parameters>)>();
+        let net_error = Arc::new(Mutex::new(None));
+
+        let mut threads = Vec::new();
+        let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
+        let o = opts.clone();
+        threads.push(spawn("tv-demux", move || {
+            while paused.load(Ordering::Relaxed) {
+                if c.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if c.load(Ordering::Relaxed) {
+                return;
+            }
+            let reader = match open(c.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !c.load(Ordering::Relaxed) {
+                        let _ = ev.send(PlayerEvent::Stopped(StopReason::Failed(format!(
+                            "can't read the stream: {e}"
+                        ))));
+                    }
+                    return;
+                }
+            };
+            demux_loop(
+                reader,
+                audio,
+                pkt_tx,
+                setup_tx,
+                ev,
+                c,
+                tr,
+                o,
+                net_error,
+                Some(paused),
+            );
         }));
 
         let c = cancel.clone();
@@ -310,8 +389,8 @@ pub fn default_track(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn demux_loop(
-    reader: QueueReader,
+fn demux_loop<R: Read + Send + 'static>(
+    reader: R,
     audio: Arc<AudioOut>,
     pkt_tx: SyncSender<ff::Packet>,
     setup_tx: Sender<(Codec, Option<ff::codec::Parameters>)>,
@@ -320,6 +399,7 @@ fn demux_loop(
     track_req: Arc<AtomicUsize>,
     opts: PlayerOpts,
     net_error: Arc<Mutex<Option<String>>>,
+    paused: Option<Arc<AtomicBool>>,
 ) {
     let stop_reason = |fallback: StopReason| -> StopReason {
         match net_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -373,6 +453,11 @@ fn demux_loop(
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
+        }
+        if paused.as_ref().is_some_and(|p| p.load(Ordering::Relaxed)) {
+            // Don't pull the ring while paused: that's the rewind window growing.
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
         }
         let req = track_req.swap(NO_REQUEST, Ordering::Relaxed);
         if req != NO_REQUEST && Some(req) != track && d.select_track(req) {

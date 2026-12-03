@@ -375,6 +375,17 @@ impl Drop for TunerStream {
     }
 }
 
+/// The same stream URL, closed by the tuner after `seconds` (a recording that should
+/// not run forever if the app forgets to hang up).
+pub fn with_duration(url: &str, seconds: u64) -> String {
+    let seconds = seconds.max(1);
+    if url.contains('?') {
+        format!("{url}&duration={seconds}")
+    } else {
+        format!("{url}?duration={seconds}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +416,18 @@ mod tests {
         let other = m(503, Some("809 Something New"));
         assert_eq!(other.kind(), "unavailable");
         assert_eq!(other.to_string(), "Tuner error 809: Something New");
+    }
+
+    #[test]
+    fn duration_query_joins_an_existing_query() {
+        assert_eq!(
+            with_duration("http://192.0.2.10:5004/auto/v7.1", 90),
+            "http://192.0.2.10:5004/auto/v7.1?duration=90"
+        );
+        assert_eq!(
+            with_duration("http://192.0.2.10:5004/auto/v7.1?transcode=none", 0),
+            "http://192.0.2.10:5004/auto/v7.1?transcode=none&duration=1"
+        );
     }
 
     #[test]

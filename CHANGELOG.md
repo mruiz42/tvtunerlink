@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (Unreleased)
+
+Rewind, recording, and a program guide. The app still has to be open for a recording to run.
+
+- **Rewind buffer**: the last 30 minutes of the channel you're watching, in 10 second
+  pieces, on disk. Space pauses (the buffer keeps filling until it's full, then it
+  stops and says so). Left/Right jump about 10 seconds. Live jumps back to the tail.
+  The buffer is deleted when you change channel or stop, and it won't grow if the disk
+  would drop under 1 GB free.
+- **Recording**: record the channel you're watching (one capture), or another channel
+  when a tuner is free. A recording never takes the tuner away from a channel you just
+  started. Starts 30 seconds early and ends 2 minutes late. The file is
+  `{recordings}/{id}.ts` plus a JSON sidecar. Play a finished one from Guide.
+  Quit the app and a slot that comes due is marked missed.
+- **Guide**: SiliconDust's XMLTV listings (about 3 days; the paid 14-day guide is not
+  used), cached and refreshed when older than 12 hours. The channel row shows what's
+  on now. Guide lists now and upcoming for the selected channel; pick one to schedule
+  it. If the guide request fails, live TV still works.
+
 ## 0.1.1 (Unreleased)
 
 Polish for the finished 0.1 watch-and-scan product:

@@ -24,7 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Frame, Pcm};
@@ -357,6 +357,9 @@ pub struct AudioOut {
     /// PTS the sound should resume from after a refill (`i64::MIN`: none), set by the
     /// presenter while it bridges.
     resume_pts: AtomicI64,
+    /// Pause / a frozen rewind spot: pull silence and leave the clock where it is, so
+    /// the picture doesn't freewheel ahead of a stream nobody is reading.
+    hold: AtomicBool,
 }
 
 impl Default for AudioOut {
@@ -367,6 +370,7 @@ impl Default for AudioOut {
             rate: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
             resume_pts: AtomicI64::new(i64::MIN),
+            hold: AtomicBool::new(false),
         }
     }
 }
@@ -398,11 +402,21 @@ impl AudioOut {
 
     /// Forget everything, including the sample rate (a new channel).
     pub fn reset(&self) {
+        self.hold.store(false, Ordering::Relaxed);
         self.resume_pts.store(i64::MIN, Ordering::Relaxed);
         *self.ring() = AudioRing::new();
         self.rate.store(0, Ordering::Relaxed);
         self.clock.publish(None, Instant::now());
         self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Freeze the clock (pause, or the gap while a seek reopens the stream).
+    pub fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::Relaxed);
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
     }
 
     /// Device side: fill `out` and publish the clock. Silence while filling.
@@ -412,6 +426,10 @@ impl AudioOut {
     /// sound returned — felt like slowing down and catching up). New audio is skipped up
     /// to the freewheel point so the timeline does not jump backward either.
     pub fn pull(&self, out: &mut [f32], now: Instant) {
+        if self.hold.load(Ordering::Relaxed) {
+            out.fill(0.0);
+            return;
+        }
         let explicit = match self.resume_pts.load(Ordering::Relaxed) {
             i64::MIN => None,
             p => Some(p),
@@ -972,6 +990,24 @@ mod tests {
             later.is_some_and(|p| p > during.unwrap()),
             "{during:?} -> {later:?}"
         );
+    }
+
+    #[test]
+    fn hold_outputs_silence_and_does_not_republish_the_clock() {
+        let out = AudioOut::new();
+        out.clock.set_latency(Duration::ZERO);
+        out.clock.set_period(Duration::from_millis(500));
+        out.push(&pcm(1_000_000, 400, 0.1));
+        let mut buf = vec![0.0; 960];
+        let t = Instant::now();
+        out.pull(&mut buf, t);
+        out.set_hold(true);
+        out.pull(&mut buf, t + Duration::from_secs(5));
+        assert!(buf.iter().all(|s| *s == 0.0));
+        // Still the publish from `t`, capped at the freewheel period — not a fresh one.
+        let frozen = out.clock.now(t + Duration::from_secs(5));
+        let capped = out.clock.now(t + Duration::from_millis(500));
+        assert_eq!(frozen, capped);
     }
 
     #[test]

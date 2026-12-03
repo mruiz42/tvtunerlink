@@ -5,8 +5,11 @@ mod app;
 mod audio;
 mod channels;
 mod connect;
+mod dvr;
+mod ingest;
 mod jobs;
 mod logfile;
+mod paths;
 mod playback;
 mod render;
 mod scan;
@@ -38,8 +41,8 @@ OPTIONS:
     -h, --help               This help
 
 Keys: ↑/↓ change channel, Enter plays the selection, digits + Enter tune a number,
-Backspace returns to the previous channel, M mute, +/- volume, A audio track,
-F fullscreen, S stop, Ctrl/⌘+F search.
+Backspace returns to the previous channel, Space pause, ←/→ seek 10 seconds,
+M mute, +/- volume, A audio track, F fullscreen, S stop, Ctrl/⌘+F search.
 ";
 
 pub struct Args {
