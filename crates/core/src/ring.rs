@@ -385,9 +385,14 @@ impl SharedRing {
     pub fn jump_live(&self) -> Option<u64> {
         let mut g = self.lock();
         let tail = g.segs.back().map(|s| s.id);
+        let edge = g.readable_end(Instant::now());
+        // The pin is not enough. A size probe seeks to the write head and used to
+        // clear it, so the button thought playback was already live while the
+        // picture was still ten seconds back.
+        let behind = g.playhead_session().saturating_add(LIVE_NEAR) < edge;
         let restart = match tail {
             // Already following the tail: Live is a no-op, not another seek.
-            Some(tail) => g.pinned || g.cursor != tail || g.origin == Origin::Cursor,
+            Some(tail) => behind || g.pinned || g.cursor != tail || g.origin == Origin::Cursor,
             None => false,
         };
         g.paused = false;
@@ -401,7 +406,6 @@ impl SharedRing {
         if let Some(tail) = tail {
             g.cursor = tail;
         }
-        let edge = g.readable_end(Instant::now());
         let at = g.live_open(edge);
         g.cursor_off = at;
         // The next ±10 s is from live, not from the rewind spot we just left.
@@ -1246,7 +1250,12 @@ impl Seek for RingReader {
         self.file = None;
         self.open_id = None;
         self.idle = None;
-        self.note();
+        // `SeekFrom::End` is how the demuxer asks for the file size. That lands on
+        // the write head, past the readable edge, and the caller seeks back at
+        // once. Noting it would clear the rewind pin and make Live a no-op.
+        if !matches!(pos, SeekFrom::End(_)) {
+            self.note();
+        }
         Ok(self.pos)
     }
 }
@@ -1701,6 +1710,34 @@ mod tests {
         assert_eq!(at, 188, "the keyframe, not the byte at the live edge");
         assert!(ring.status().at_live);
         assert!(ring.jump_live().is_none());
+    }
+
+    #[test]
+    fn a_size_probe_keeps_the_rewind_pin() {
+        // avio_size seeks to the end and back. That used to look like the playhead
+        // had caught live, so the Live button then did nothing.
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&vec![0x47u8; 80_000], t0 + Duration::from_secs(20))
+            .unwrap();
+        let at = ring.seek_by(-1).expect("step back");
+        assert!(ring.status().pinned);
+        assert!(!ring.status().at_live);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = ring.reader(cancel);
+        let end = reader.seek(SeekFrom::End(0)).unwrap();
+        reader.seek(SeekFrom::Start(at)).unwrap();
+        assert!(end > at);
+        assert!(ring.status().pinned, "the size probe dropped the rewind");
+        assert!(!ring.status().at_live);
+        assert!(ring.jump_live().is_some());
     }
 
     #[test]
