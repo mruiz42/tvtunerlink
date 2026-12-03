@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 (Unreleased)
+
+The picture controls, a now-playing strip, and a channel grid. Recordings that are
+already running ask before the window closes.
+
+- **Controls**: the bar under the picture is icon buttons (36×36) with the old words
+  as hover text. The keys are unchanged. A pill shows **Live** (green) or **Behind
+  1:05** (amber) while a live buffer is playing. Paused, buffer full, and disk almost
+  full stay on that pill. The Live button still jumps to the newest bytes.
+- **What's on**: a strip above the bar shows the current program, its clock times, a
+  bar through the show, and the next title. A chevron collapses it; that choice is
+  remembered. With no listing it says the guide has nothing for this channel.
+- **Guide**: the Guide button is an icon on the control bar. It opens a channel-by-time
+  grid on the picture (about 30 minutes back through the next two hours, with a line
+  at now). Click a cell to select that channel; the mark on a cell schedules it.
+  Finished recordings still play from the list at the bottom of the grid.
+- **Recording**: a red dot sits on the channel being recorded, in the list and on the
+  record icon while that channel is on screen. Closing the window during a recording
+  asks first. Quitting stops the capture, syncs the partial file, and marks the slot
+  done. A recording that has not started does not ask.
+- **Scan**: Scan channels is in Settings and still asks before it replaces the lineup.
+  The first time a connected tuner has no channels, the app offers to scan; dismissing
+  that, or finishing a scan, means it won't ask again. A tuner that already has
+  channels is not asked. While a scan is running, the top bar shows the percent.
+
 ## 0.2.0 (Unreleased)
 
 Rewind, recording, and a program guide. The app still has to be open for a recording to run.

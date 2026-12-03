@@ -6,6 +6,7 @@ mod audio;
 mod channels;
 mod connect;
 mod dvr;
+mod icons;
 mod ingest;
 mod jobs;
 mod logfile;

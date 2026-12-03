@@ -7,6 +7,23 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
 > Inc., used here only to describe compatibility.
 
+## Features (0.3)
+- **Controls** under the picture are icons, with a pill that says **Live** or how far
+  behind you are (`Behind 1:05`). Pause, ±10 seconds, Live, record, channel up/down,
+  back, mute, full screen, the guide, and settings are on that bar. The audio track
+  menu and volume slider stay.
+- **What's on** sits above the bar: the current program, its times, how far through it
+  you are, and what's next. It collapses, and that choice is remembered.
+- **Guide grid**: every channel against the clock, from about 30 minutes ago through
+  the next two hours, with a line at now. Click a program to select the channel; the
+  mark on it schedules a recording. Finished recordings play from the list under the grid.
+- **While recording**: the channel row (and the record icon, when that channel is on
+  screen) shows a red dot. Closing the window asks before it stops the capture and
+  keeps the file saved so far.
+- **Channel scan** lives in Settings. The first time a tuner has no channels, the app
+  asks once whether to scan. A scan that is already running shows its percent in the
+  top bar.
+
 ## Features (0.2)
 - **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
   series of short files; the oldest is deleted when the window is full, so the cap
@@ -37,15 +54,15 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - **Audio tracks**: switch language or described video (key `A`).
 - Clear messages for *tuning*, *no signal*, *both tuners in use* (with what each tuner is
   showing, retried automatically) and *stream lost* (retried).
-- **Channel scan** (top bar → *Scan channels*): pick Antenna or Cable, confirm, and watch
+- **Channel scan** (Settings → *Scan channels*): pick Antenna or Cable, confirm, and watch
   progress and channels found; stop it if needed; the list reloads at the end. A scan
   replaces the tuner's lineup and stops everything playing on the tuner, so the app asks
-  first.
+  first. The first time a tuner has no channels, the app offers to scan.
 - Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
   taken that a recording elsewhere might need.
 
 Captions, discovery across the LAN, a background recording service, series passes,
-the paid 14-day guide, a full channel grid, and copy-protected channels are not in 0.2.
+the paid 14-day guide, and copy-protected channels are not in this release.
 
 ## Keys
 | Key | Action |
