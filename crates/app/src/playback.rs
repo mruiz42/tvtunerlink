@@ -325,12 +325,18 @@ impl Playback {
         let file = std::fs::File::open(path)?;
         let hold = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let player = Player::start(
-            HoldRead {
-                inner: file,
-                hold: Arc::clone(&hold),
-                stop: Arc::clone(&stop),
+        let (hold2, stop2) = (Arc::clone(&hold), Arc::clone(&stop));
+        // Same paced path as rewind: a file can be read faster than realtime, and the
+        // live audio ring would skip ahead through it.
+        let player = Player::start_shift(
+            move |_| {
+                Ok(Box::new(HoldRead {
+                    inner: file,
+                    hold: hold2,
+                    stop: stop2,
+                }))
             },
+            Arc::new(AtomicBool::new(false)),
             self.out.clone(),
             self.player_opts(),
         );

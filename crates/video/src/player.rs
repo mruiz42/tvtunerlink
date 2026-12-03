@@ -508,7 +508,28 @@ fn demux_loop<R: Read + Send + 'static>(
                     match a.decode(&p.packet) {
                         Ok(pcm) => {
                             for x in &pcm {
-                                audio.push(x);
+                                if paused.is_some() {
+                                    // The bytes are already on disk. Read them at the
+                                    // speed the sound card plays, or a seek races
+                                    // through the buffer and snaps back to live.
+                                    while !audio.has_room() {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let step = if paused
+                                            .as_ref()
+                                            .is_some_and(|p| p.load(Ordering::Relaxed))
+                                        {
+                                            30
+                                        } else {
+                                            10
+                                        };
+                                        std::thread::sleep(Duration::from_millis(step));
+                                    }
+                                    audio.push_keeping(x);
+                                } else {
+                                    audio.push(x);
+                                }
                             }
                         }
                         Err(e) => {

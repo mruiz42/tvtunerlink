@@ -1,20 +1,22 @@
-//! On-disk MPEG-TS rewind buffer.
+//! On-disk MPEG-TS rewind buffer: one file per tune.
 //!
-//! The tuner delivers in real time, so segments are cut on a wall clock (10 s), not on
-//! PTS — this crate has no FFmpeg. The writer appends; a reader starts at the live edge
-//! (or at a seek) and follows forward. While paused, the window is not trimmed: if it
-//! hits the cap, ingest stops and [`RingStatus::full`] is set rather than overwriting
-//! the paused spot. Below 1 GB free, the ring also refuses to grow.
+//! The tuner delivers in real time. The whole session is appended to `buffer.ts`.
+//! Every [`SEGMENT`] the writer remembers the file offset, which is what Left/Right
+//! jumps to. While paused, nothing is forgotten: if the window hits the cap, ingest
+//! stops and [`RingStatus::full`] is set rather than overwriting the paused spot.
+//! Below 1 GB free, the file also refuses to grow. Bytes already behind the playhead
+//! and past the cap are punched out of the file when the OS allows it, so a long
+//! viewing session does not keep the whole recording.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Default segment length. One Left/Right step.
+/// How far one Left/Right step moves.
 pub const SEGMENT: Duration = Duration::from_secs(10);
 /// Default rewind cap.
 pub const CAP: Duration = Duration::from_secs(30 * 60);
@@ -43,10 +45,11 @@ pub struct RingStatus {
     pub full: bool,
     pub disk_low: bool,
     pub at_live: bool,
-    /// How far the reader is behind the newest segment.
+    /// How far the reader is behind the newest bookmark, in steps of [`SEGMENT`].
     pub behind: Duration,
-    /// Approximate time stored (segment count × segment length).
+    /// Approximate time stored (bookmark count × segment length).
     pub buffered: Duration,
+    /// Bookmarks in the window. One file holds all of them.
     pub segments: usize,
 }
 
@@ -60,12 +63,12 @@ pub struct RingOpts {
     pub min_free: u64,
     pub free: FreeSpace,
     /// How long the live edge may sit still before the reader reports the tuner gone.
-    /// Restarted whenever a byte arrives. Not "this long after the first catch-up".
+    /// Restarted whenever a byte arrives.
     pub stall: Duration,
 }
 
 impl RingOpts {
-    /// 10 s segments, 30 minutes, stop growing under 1 GB free.
+    /// 10 s steps, 30 minutes, stop growing under 1 GB free.
     pub fn standard() -> Self {
         Self {
             segment: SEGMENT,
@@ -88,29 +91,44 @@ impl RingOpts {
     }
 }
 
-struct Seg {
+/// Where a new reader begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// The start of this tune, even if a few bookmarks were written before the reader
+    /// was created.
+    Oldest,
+    /// The bookmark [`Inner::cursor`] names.
+    Cursor,
+    /// The current end of the file (back to live).
+    Tail,
+}
+
+struct Mark {
     id: u64,
-    path: PathBuf,
+    offset: u64,
 }
 
 struct Inner {
     dir: PathBuf,
+    path: PathBuf,
     segment: Duration,
-    max_segs: usize,
+    max_marks: usize,
     min_free: u64,
     free: FreeSpace,
     stall: Duration,
-    segs: VecDeque<Seg>,
-    cur: Option<File>,
-    cur_opened: Option<Instant>,
+    marks: VecDeque<Mark>,
+    file: Option<File>,
+    len: u64,
+    opened_at: Option<Instant>,
     next_id: u64,
     paused: bool,
     pinned: bool,
     full: bool,
     disk_low: bool,
-    /// Segment a new reader starts at. 0: nothing written yet.
+    origin: Origin,
+    /// Bookmark a seek lands on.
     cursor: u64,
-    /// Segment the current reader is in.
+    /// Bookmark the current reader is in. Eviction will not pass it.
     reading: Option<u64>,
     /// Bumped on seek / jump-to-live so the previous reader stops.
     reader_gen: u64,
@@ -126,7 +144,6 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        // Last handle: the session directory is only ours.
         if let Ok(g) = self.inner.get_mut() {
             let _ = fs::remove_dir_all(&g.dir);
         }
@@ -140,7 +157,8 @@ pub struct SharedRing {
 }
 
 impl SharedRing {
-    /// `dir` is created and removed when the last handle drops.
+    /// `dir` is created and removed when the last handle drops. The stream itself is
+    /// `buffer.ts` inside it.
     pub fn open(dir: impl Into<PathBuf>, opts: RingOpts) -> io::Result<Self> {
         if opts.segment.is_zero() {
             return Err(io::Error::new(
@@ -150,22 +168,26 @@ impl SharedRing {
         }
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        let max_segs = (opts.cap.as_secs().div_ceil(opts.segment.as_secs())).max(1) as usize;
+        let max_marks = (opts.cap.as_secs().div_ceil(opts.segment.as_secs())).max(1) as usize;
+        let path = dir.join("buffer.ts");
         let inner = Inner {
             dir,
+            path,
             segment: opts.segment,
-            max_segs,
+            max_marks,
             min_free: opts.min_free,
             free: opts.free,
             stall: opts.stall,
-            segs: VecDeque::new(),
-            cur: None,
-            cur_opened: None,
+            marks: VecDeque::new(),
+            file: None,
+            len: 0,
+            opened_at: None,
             next_id: 1,
             paused: false,
             pinned: false,
             full: false,
             disk_low: false,
+            origin: Origin::Oldest,
             cursor: 0,
             reading: None,
             reader_gen: 1,
@@ -202,17 +224,17 @@ impl SharedRing {
             g.full = true;
             return Ok(WriteStatus::Full);
         }
-        if g.needs_rotate(now) && !g.make_room() {
+        let new_window = g
+            .opened_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= g.segment);
+        if new_window && g.opened_at.is_some() && !g.make_room() {
             g.full = true;
             return Ok(WriteStatus::Full);
         }
-        if g.cur.is_none() || g.needs_rotate(now) {
-            g.start_segment(now)?;
+        if new_window {
+            g.start_window(now)?;
         }
-        g.cur
-            .as_mut()
-            .ok_or_else(|| io::Error::other("no segment"))?
-            .write_all(data)?;
+        g.write_all(data)?;
         g.full = false;
         g.disk_low = false;
         self.owner.cv.notify_all();
@@ -235,17 +257,35 @@ impl SharedRing {
         Arc::clone(&self.owner.paused_flag)
     }
 
-    /// Move the restart point by `delta` segments. `true` when the player has to reopen
+    /// Move the restart point by `delta` bookmarks. `true` when the player has to reopen
     /// (the position actually changed).
     pub fn seek_by(&self, delta: i32) -> bool {
         if delta == 0 {
             return false;
         }
         let mut g = self.lock();
-        if g.segs.is_empty() {
+        if g.marks.is_empty() {
             return false;
         }
-        let ids: Vec<u64> = g.segs.iter().map(|s| s.id).collect();
+        // Live playback sits at the end of the file, past the current bookmark.
+        // The first step back lands on that bookmark (the start of this 10 s), unless
+        // the window only just opened — then it would barely move, so step further.
+        if g.origin == Origin::Tail && delta < 0 {
+            let into = g
+                .opened_at
+                .map(|t| Instant::now().saturating_duration_since(t))
+                .unwrap_or(g.segment);
+            if into >= g.segment / 2 {
+                let tail = g.marks.back().map(|m| m.id);
+                g.reading = Some(g.cursor);
+                g.pinned = tail.is_some_and(|t| t != g.cursor);
+                g.origin = Origin::Cursor;
+                g.reader_gen = g.reader_gen.wrapping_add(1);
+                self.owner.cv.notify_all();
+                return true;
+            }
+        }
+        let ids: Vec<u64> = g.marks.iter().map(|m| m.id).collect();
         let cur = ids
             .iter()
             .position(|id| *id == g.cursor)
@@ -259,21 +299,25 @@ impl SharedRing {
         g.cursor = new_id;
         g.reading = Some(new_id);
         g.pinned = new_id != tail;
+        g.origin = Origin::Cursor;
         g.reader_gen = g.reader_gen.wrapping_add(1);
         self.owner.cv.notify_all();
         true
     }
 
-    /// Clear pause and pin to the newest segment. `true` when the player has to reopen.
+    /// Clear pause and pin to the end of the file. `true` when the player has to reopen.
     pub fn jump_live(&self) -> bool {
         let mut g = self.lock();
-        let tail = g.segs.back().map(|s| s.id);
+        let tail = g.marks.back().map(|m| m.id);
         let restart = match tail {
-            Some(tail) => g.pinned || g.cursor != tail,
+            // Oldest means the viewer has been following the file since the tune.
+            // Already on its last bookmark: Live is a no-op, not another restart.
+            Some(tail) => g.pinned || g.cursor != tail || g.origin == Origin::Cursor,
             None => false,
         };
         g.paused = false;
         g.pinned = false;
+        g.origin = Origin::Tail;
         self.owner.paused_flag.store(false, Ordering::SeqCst);
         if let Some(tail) = tail {
             g.cursor = tail;
@@ -288,24 +332,32 @@ impl SharedRing {
 
     pub fn status(&self) -> RingStatus {
         let g = self.lock();
-        let tail = g.segs.back().map(|s| s.id);
-        let reading = g.reading.unwrap_or(g.cursor);
-        let behind_n = tail.map(|t| t.saturating_sub(reading)).unwrap_or(0);
+        let cur = g
+            .reading
+            .filter(|id| g.marks.iter().any(|m| m.id == *id))
+            .or_else(|| g.marks.iter().any(|m| m.id == g.cursor).then_some(g.cursor));
+        let behind_n = match (g.marks.back().map(|m| m.id), cur) {
+            (Some(tail), Some(cur)) => {
+                let ti = g.marks.iter().position(|m| m.id == tail).unwrap_or(0);
+                let ci = g.marks.iter().position(|m| m.id == cur).unwrap_or(ti);
+                ti.saturating_sub(ci)
+            }
+            _ => 0,
+        };
         RingStatus {
             paused: g.paused,
             pinned: g.pinned,
             full: g.full,
             disk_low: g.disk_low,
-            at_live: !g.paused && !g.pinned && behind_n == 0,
+            at_live: !g.paused && behind_n == 0,
             behind: g.segment * behind_n as u32,
-            buffered: g.segment * g.segs.len() as u32,
-            segments: g.segs.len(),
+            buffered: g.segment * g.marks.len() as u32,
+            segments: g.marks.len(),
         }
     }
 
-    /// A reader. If the ring is still empty, it locks onto the oldest segment that
-    /// appears (the start of this tune) and follows. A reader made after a seek starts
-    /// at the cursor.
+    /// A reader. Created while the file is still empty, it starts at the first byte
+    /// written. After a seek it starts at that bookmark; after Live, at the end.
     pub fn reader(&self, cancel: Arc<AtomicBool>) -> RingReader {
         let g = self.lock();
         RingReader {
@@ -313,8 +365,10 @@ impl SharedRing {
             cancel,
             epoch: g.reader_gen,
             stall: g.stall,
-            from_oldest: g.segs.is_empty(),
-            current: None,
+            origin: g.origin,
+            path: g.path.clone(),
+            offset: 0,
+            positioned: false,
             file: None,
             idle: None,
         }
@@ -323,9 +377,9 @@ impl SharedRing {
     pub fn close(&self) {
         let mut g = self.lock();
         g.closed = true;
-        if let Some(f) = g.cur.take() {
-            let _ = f.sync_all();
-        }
+        // Dropping the file hands the bytes to the kernel. The reader has its own
+        // handle; an fsync here would only stall the thread that closed it.
+        g.file.take();
         self.owner.cv.notify_all();
     }
 
@@ -341,13 +395,8 @@ impl SharedRing {
 }
 
 impl Inner {
-    fn needs_rotate(&self, now: Instant) -> bool {
-        self.cur_opened
-            .is_some_and(|t| now.saturating_duration_since(t) >= self.segment)
-    }
-
     fn make_room(&mut self) -> bool {
-        while self.segs.len() >= self.max_segs {
+        while self.marks.len() >= self.max_marks {
             if !self.evict_oldest() {
                 return false;
             }
@@ -358,10 +407,10 @@ impl Inner {
     fn evict_oldest(&mut self) -> bool {
         // Keep the open tail, and while paused keep the whole window (don't overwrite
         // the spot the user is sitting on). A seek pins everything from the cursor on.
-        if self.segs.len() <= 1 || self.paused {
+        if self.marks.len() <= 1 || self.paused {
             return false;
         }
-        let id = self.segs[0].id;
+        let id = self.marks[0].id;
         if self.reading == Some(id) {
             return false;
         }
@@ -371,37 +420,63 @@ impl Inner {
                 return false;
             }
         }
-        let seg = self.segs.pop_front().expect("len > 1");
-        let _ = fs::remove_file(&seg.path);
+        self.marks.pop_front();
+        if let (Some(file), Some(retain)) =
+            (self.file.as_ref(), self.marks.front().map(|m| m.offset))
+        {
+            release_prefix(file, retain);
+        }
         true
     }
 
-    fn start_segment(&mut self, now: Instant) -> io::Result<()> {
-        // Drop the previous file. write() already handed those bytes to the kernel, so
-        // a reader following the tail can see them without an fsync on this lock.
-        self.cur.take();
+    fn start_window(&mut self, now: Instant) -> io::Result<()> {
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.file = Some(file);
+        }
         let id = self.next_id;
         self.next_id += 1;
-        let path = self.dir.join(format!("{id:06}.ts"));
-        let file = File::create(&path)?;
-        self.segs.push_back(Seg { id, path });
-        self.cur = Some(file);
-        self.cur_opened = Some(now);
+        self.marks.push_back(Mark {
+            id,
+            offset: self.len,
+        });
+        self.opened_at = Some(now);
         if !self.pinned {
             self.cursor = id;
         }
         Ok(())
     }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no buffer file"))?;
+        file.write_all(data)?;
+        self.len += data.len() as u64;
+        Ok(())
+    }
 }
 
-/// `Read` over the ring, from a start segment forward, blocking at the live edge.
+enum Open {
+    Ready,
+    Wait,
+    Eof,
+}
+
+/// `Read` over the one buffer file, from a start offset forward, blocking at the live edge.
 pub struct RingReader {
     owner: Arc<Owner>,
     cancel: Arc<AtomicBool>,
     epoch: u64,
     stall: Duration,
-    from_oldest: bool,
-    current: Option<u64>,
+    origin: Origin,
+    path: PathBuf,
+    offset: u64,
+    positioned: bool,
     file: Option<File>,
     idle: Option<Instant>,
 }
@@ -411,34 +486,87 @@ impl RingReader {
         self.owner.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn superseded(&self, g: &Inner) -> bool {
-        g.reader_gen != self.epoch || self.cancel.load(Ordering::Relaxed)
+    /// `true` when this reader should return end-of-stream. A seek bumps the generation
+    /// before the old player is cancelled; wait for that cancel so the end is not
+    /// reported as "the broadcast ended" (which would retune).
+    fn finish(&self) -> bool {
+        let replaced = self.lock().reader_gen != self.epoch;
+        if self.cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !replaced {
+            return false;
+        }
+        while !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
-}
 
-/// Which segment to open next. `None` when there isn't one yet (or no later one).
-fn pick_id(
-    from_oldest: bool,
-    current: Option<u64>,
-    cursor: u64,
-    segs: &VecDeque<Seg>,
-) -> Option<u64> {
-    if segs.is_empty() {
-        return None;
+    fn wait(&self) {
+        let g = self.lock();
+        let _ = self
+            .owner
+            .cv
+            .wait_timeout(g, Duration::from_millis(200))
+            .unwrap_or_else(|e| e.into_inner());
     }
-    if let Some(cur) = current {
-        return segs.iter().find(|s| s.id > cur).map(|s| s.id);
+
+    fn start_offset(origin: Origin, cursor: u64, len: u64, marks: &VecDeque<Mark>) -> u64 {
+        match origin {
+            Origin::Oldest => marks.front().map(|m| m.offset).unwrap_or(0),
+            Origin::Tail => len,
+            Origin::Cursor => marks
+                .iter()
+                .find(|m| m.id == cursor)
+                .map(|m| m.offset)
+                .unwrap_or(len),
+        }
     }
-    if from_oldest {
-        return Some(segs[0].id);
+
+    fn open_at(&mut self) -> io::Result<Open> {
+        let offset = if self.positioned {
+            let keep = self.lock().marks.front().map(|m| m.offset).unwrap_or(0);
+            self.offset.max(keep)
+        } else {
+            let g = self.lock();
+            if g.marks.is_empty() {
+                return Ok(if g.closed { Open::Eof } else { Open::Wait });
+            }
+            Self::start_offset(self.origin, g.cursor, g.len, &g.marks)
+        };
+        self.offset = offset;
+        self.positioned = true;
+        {
+            let mut g = self.lock();
+            if g.reader_gen == self.epoch {
+                g.reading = g
+                    .marks
+                    .iter()
+                    .rev()
+                    .find(|m| m.offset <= offset)
+                    .map(|m| m.id);
+            }
+        }
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        self.file = Some(file);
+        self.idle = None;
+        Ok(Open::Ready)
     }
-    if cursor != 0 && segs.iter().any(|s| s.id == cursor) {
-        return Some(cursor);
+
+    fn note_reading(&mut self) {
+        let mut g = self.lock();
+        if g.reader_gen != self.epoch {
+            return;
+        }
+        g.reading = g
+            .marks
+            .iter()
+            .rev()
+            .find(|m| m.offset <= self.offset)
+            .map(|m| m.id);
     }
-    segs.iter()
-        .find(|s| s.id >= cursor)
-        .map(|s| s.id)
-        .or_else(|| segs.front().map(|s| s.id))
 }
 
 impl Read for RingReader {
@@ -447,88 +575,44 @@ impl Read for RingReader {
             return Ok(0);
         }
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
+            if self.finish() {
                 return Ok(0);
             }
             if self.file.is_none() {
-                let opened = {
-                    let g = self.lock();
-                    if self.superseded(&g) {
-                        return Ok(0);
+                match self.open_at()? {
+                    Open::Ready => continue,
+                    Open::Wait => {
+                        self.wait();
+                        continue;
                     }
-                    let id = pick_id(self.from_oldest, self.current, g.cursor, &g.segs);
-                    let path = id
-                        .and_then(|id| g.segs.iter().find(|s| s.id == id).map(|s| s.path.clone()));
-                    let closed = g.closed;
-                    (id, path, closed)
-                };
-                if let (Some(id), Some(path)) = (opened.0, opened.1) {
-                    let file = File::open(&path)?;
-                    let mut g = self.lock();
-                    if self.superseded(&g) {
-                        return Ok(0);
-                    }
-                    if g.reader_gen == self.epoch {
-                        g.reading = Some(id);
-                    }
-                    drop(g);
-                    self.current = Some(id);
-                    self.file = Some(file);
-                    self.idle = None;
-                    self.from_oldest = false;
-                    continue;
+                    Open::Eof => return Ok(0),
                 }
-                if opened.2 {
-                    return Ok(0);
-                }
-                let g = self.lock();
-                let (_g, _) = self
-                    .owner
-                    .cv
-                    .wait_timeout(g, Duration::from_millis(200))
-                    .unwrap_or_else(|e| e.into_inner());
-                continue;
             }
-
-            match self.file.as_mut().expect("file").read(buf) {
-                Ok(0) => {}
-                Ok(n) => {
-                    // Bytes arrived. The stall timer is "silence so far", not
-                    // "time since we first caught the live edge".
-                    self.idle = None;
-                    return Ok(n);
-                }
+            let n = match self.file.as_mut().expect("open").read(buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
-            }
-            // End of this file. A later segment, a closed ring, or the tail still growing.
-            let pos = self
-                .file
-                .as_mut()
-                .expect("file")
-                .stream_position()
-                .unwrap_or(0);
-            let cur = self.current.unwrap_or(0);
-            let edge = {
-                let g = self.lock();
-                if self.superseded(&g) {
-                    return Ok(0);
-                }
-                Edge {
-                    later: g.segs.iter().any(|s| s.id > cur),
-                    closed: g.closed,
-                    held: g.full || g.disk_low,
-                }
             };
-            if edge.later {
-                self.file = None;
+            if n > 0 {
+                self.offset += n as u64;
                 self.idle = None;
+                self.note_reading();
+                return Ok(n);
+            }
+            // Caught up with the writer, or this handle can't see the append yet.
+            let (len, closed, held) = {
+                let g = self.lock();
+                (g.len, g.closed, g.full || g.disk_low)
+            };
+            if self.offset < len {
+                // Windows does not always surface an append on the same handle.
+                self.file = None;
                 continue;
             }
-            if edge.closed {
+            if closed {
                 return Ok(0);
             }
-            if edge.held {
-                // Ingest stopped on purpose; the tuner isn't gone.
+            if held {
                 self.idle = None;
             } else {
                 let started = *self.idle.get_or_insert_with(Instant::now);
@@ -539,38 +623,98 @@ impl Read for RingReader {
                     ));
                 }
             }
+            self.wait();
+            // Same handle on Unix: the next read sees bytes appended after the last EOF.
+            #[cfg(windows)]
             {
-                let g = self.lock();
-                let (_g, _) = self
-                    .owner
-                    .cv
-                    .wait_timeout(g, Duration::from_millis(200))
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-            // Re-open so an append is visible (Windows doesn't always surface it on the
-            // same handle). The byte offset is the same.
-            self.file = None;
-            if let Some(id) = self.current {
-                let path = {
-                    let g = self.lock();
-                    g.segs.iter().find(|s| s.id == id).map(|s| s.path.clone())
-                };
-                if let Some(path) = path {
-                    let mut f = File::open(path)?;
-                    f.seek(SeekFrom::Start(pos))?;
-                    self.file = Some(f);
-                } else {
-                    self.current = None;
-                }
+                self.file = None;
             }
         }
     }
 }
 
-struct Edge {
-    later: bool,
-    closed: bool,
-    held: bool,
+/// Forget `retain_from` bytes at the front of `file`. Failure leaves them in place;
+/// the reader still starts at the retained bookmark, so the only cost is disk.
+fn release_prefix(file: &File, retain_from: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let align = 4096u64;
+        let len = retain_from - (retain_from % align);
+        if len == 0 {
+            return;
+        }
+        let _ = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE,
+                0,
+                len as libc::off_t,
+            )
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[repr(C)]
+        struct Punch {
+            flags: u32,
+            reserved: u32,
+            offset: i64,
+            length: i64,
+        }
+        let align = 4096u64;
+        let len = retain_from - (retain_from % align);
+        if len == 0 {
+            return;
+        }
+        let hole = Punch {
+            flags: 0,
+            reserved: 0,
+            offset: 0,
+            length: len as i64,
+        };
+        // F_PUNCHHOLE
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), 99, &hole);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let align = 65_536u64;
+        let len = retain_from - (retain_from % align);
+        if len == 0 {
+            return;
+        }
+        unsafe {
+            let mut returned = 0u32;
+            let handle = file.as_raw_handle();
+            windows_ioctl(
+                handle,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+            );
+            let range = [0i64, len as i64];
+            windows_ioctl(
+                handle,
+                FSCTL_SET_ZERO_DATA,
+                range.as_ptr().cast(),
+                std::mem::size_of_val(&range) as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (file, retain_from);
+    }
 }
 
 /// Free bytes on the volume holding `path` (the directory must exist). `None` if it
@@ -614,6 +758,11 @@ pub fn disk_free(path: &Path) -> Option<u64> {
 }
 
 #[cfg(windows)]
+const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+#[cfg(windows)]
+const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetDiskFreeSpaceExW(
@@ -621,6 +770,16 @@ unsafe extern "system" {
         free_to_caller: *mut u64,
         total: *mut u64,
         total_free: *mut u64,
+    ) -> i32;
+    fn DeviceIoControl(
+        handle: *mut core::ffi::c_void,
+        code: u32,
+        in_buf: *const core::ffi::c_void,
+        in_len: u32,
+        out_buf: *mut core::ffi::c_void,
+        out_len: u32,
+        returned: *mut u32,
+        overlapped: *mut core::ffi::c_void,
     ) -> i32;
 }
 
@@ -632,6 +791,30 @@ unsafe fn windows_free(
     total_free: *mut u64,
 ) -> i32 {
     unsafe { GetDiskFreeSpaceExW(dir, free_to_caller, total, total_free) }
+}
+
+#[cfg(windows)]
+unsafe fn windows_ioctl(
+    handle: *mut core::ffi::c_void,
+    code: u32,
+    input: *const core::ffi::c_void,
+    input_len: u32,
+    output: *mut core::ffi::c_void,
+    output_len: u32,
+    returned: *mut u32,
+) -> i32 {
+    unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            input,
+            input_len,
+            output,
+            output_len,
+            returned,
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -678,6 +861,26 @@ mod tests {
     }
 
     #[test]
+    fn every_window_is_the_same_file() {
+        let dir = scratch();
+        let ring = SharedRing::open(
+            &dir,
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(b"AAA", t0).unwrap();
+        ring.write(b"BBB", t0 + Duration::from_secs(10)).unwrap();
+        ring.write(b"CCC", t0 + Duration::from_secs(20)).unwrap();
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["buffer.ts"]);
+        assert_eq!(ring.status().segments, 3);
+    }
+
+    #[test]
     fn the_cap_drops_segments_already_behind_live() {
         let ring = SharedRing::open(
             scratch(),
@@ -716,7 +919,8 @@ mod tests {
         assert!(st.full && st.paused);
         assert_eq!(st.segments, 2);
         ring.set_paused(false);
-        // Room again: the next rotation may evict, but the bytes we refused are absent.
+        // Room again: the next window may drop the oldest bookmark, but the bytes we
+        // refused are absent.
         ring.seek_by(-10);
         ring.close();
         let cancel = Arc::new(AtomicBool::new(false));

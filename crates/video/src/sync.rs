@@ -174,6 +174,27 @@ impl AudioRing {
         }
     }
 
+    /// Like [`AudioRing::push`], but never drops the front.
+    ///
+    /// A rewind seek or a recording can be read far faster than realtime. Dropping the
+    /// front there skips ahead through the buffer (the picture races, then settles on
+    /// the live edge). The caller waits until [`AudioOut::has_room`] instead.
+    pub fn push_keeping(&mut self, pcm: &Pcm) {
+        if pcm.rate == 0 || pcm.channels != 2 || pcm.samples.is_empty() {
+            return;
+        }
+        if pcm.rate != self.rate {
+            self.clear();
+            self.rate = pcm.rate;
+        }
+        self.frames += (pcm.samples.len() / 2) as u64;
+        self.chunks.push_back(Chunk {
+            pts_us: pcm.pts_us,
+            samples: pcm.samples.clone(),
+            pos: 0,
+        });
+    }
+
     /// Drop `n` sample frames from the front.
     fn skip(&mut self, mut n: u64) {
         while n > 0 {
@@ -384,11 +405,26 @@ impl AudioOut {
         self.ring.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Player side: add decoded audio.
+    /// Player side: add decoded audio. A burst past [`AUDIO_CAP`] drops the front so a
+    /// live tuner can catch the broadcast after a stall.
     pub fn push(&self, pcm: &Pcm) {
         let mut r = self.ring();
         r.push(pcm);
         self.rate.store(r.rate(), Ordering::Relaxed);
+    }
+
+    /// Add decoded audio without discarding anything already buffered.
+    pub fn push_keeping(&self, pcm: &Pcm) {
+        let mut r = self.ring();
+        r.push_keeping(pcm);
+        self.rate.store(r.rate(), Ordering::Relaxed);
+    }
+
+    /// False when the ring is at the drift band. A paced reader waits, instead of
+    /// pushing more and letting [`AudioRing::push`] throw away the beginning.
+    pub fn has_room(&self) -> bool {
+        let r = self.ring();
+        r.rate() == 0 || r.level() < AUDIO_TARGET + AUDIO_BAND
     }
 
     /// Drop buffered audio (track switch, discontinuity, stop). The clock stops until
@@ -821,6 +857,20 @@ mod tests {
         }
         later.push(&pcm(5_000_000, 400, 0.1));
         assert!(later.level() > high, "{:?}", later.level());
+    }
+
+    #[test]
+    fn paced_audio_keeps_the_beginning_of_a_burst() {
+        let mut r = AudioRing::new();
+        r.push_keeping(&pcm(5_000_000, 2_000, 0.25));
+        assert!(r.level() >= Duration::from_millis(1_900));
+        let mut out = vec![0.0; 960];
+        // 2 s is already past the start threshold, so the first pull is the start.
+        assert_eq!(r.pull(&mut out), Some(5_000_000));
+        let out_live = AudioOut::new();
+        assert!(out_live.has_room());
+        out_live.push_keeping(&pcm(0, 600, 0.1));
+        assert!(!out_live.has_room());
     }
 
     #[test]
