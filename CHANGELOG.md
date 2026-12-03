@@ -2,23 +2,27 @@
 
 ## 0.3.0 (Unreleased)
 
-The picture controls, a timeshift track, and a time-grid guide in the channel list.
-Recordings that are already running ask before the window closes.
+The picture controls, the current program on the bar, and a time-grid guide in the
+channel list. Recordings that are already running ask before the window closes.
 
 - **Controls**: one row of icon buttons (36×36) with the old words as hover text. The
-  keys are unchanged. Mute, a fixed-width volume slider, the audio menu, and full
-  screen are at the right. Settings is a small gear at the top right.
+  keys are unchanged. A gap separates playback from record and the channel buttons.
+  Mute, a fixed-width volume slider, the audio menu, and full screen are at the
+  right. Settings is a small gear at the top right.
   About and Change tuner moved into Settings.
-- **Timeshift**: the track between those groups is the rewind buffer, not the TV
-  show. The right edge is live. A playhead marks playback, and the gap is how far
-  behind you are. Hover says **Live** or **Behind 1:05**. Paused, buffer full, and
-  disk almost full stay as text on the track. Click, or drag and release, seeks to
-  that point and snaps to the preceding keyframe. A recording file says Playing or
-  Paused and does not seek.
+- **Now playing**: the block between the icons and the volume controls is the
+  current program, from its start clock to its end clock, with the title clipped
+  inside. Blue is the rewind buffer (what you can watch or rewatch). Gray is the
+  rest of the show. A line marks playback: on the right edge of the blue when live,
+  inside the blue when behind. Click or drag inside the blue seeks and snaps to the
+  preceding keyframe. **Up next** is the following title. Hover says **Live** or
+  **Behind 1:05**. Paused, buffer full, and disk almost full stay as a note on the
+  block. A recording file says Playing or Paused and does not seek.
 - **Guide**: next to Favorites. It widens the channel list into a grid of program
-  blocks, from 30 minutes ago through the next two hours. A ruler marks the half
-  hours and a line marks now. Click a block or the channel name to select;
-  double-click plays. Right-click a block to record it once or every week. Finished
+  blocks, from 30 minutes ago through the next two hours. The half-hour ruler stays
+  put while the channels scroll, and a line marks now. Click a block or the channel
+  name to select; double-click plays. Right-click a block to record it once or every
+  week. Finished
   recordings still play from the list at the bottom.
 - **Recording**: a red dot sits on the channel being recorded, in the list and on the
   record icon while that channel is on screen. Closing the window during a recording

@@ -120,8 +120,8 @@ pub struct App {
     screenshot: Option<Screenshot>,
     dvr: Dvr,
     guide_open: bool,
-    /// Playhead preview while dragging the timeshift track. 0 is the oldest
-    /// byte, 1 is live.
+    /// Playhead preview while dragging the program block. 0 is the show's
+    /// start, 1 is its end.
     scrub: Option<f32>,
     /// Ask before quitting while a capture is running.
     quit_ask: bool,
@@ -534,6 +534,7 @@ impl App {
             if icons::button(ui, can_seek, "Jump to live", Icon::Live, None).clicked() {
                 self.playback.jump_live();
             }
+            ui.add_space(12.0);
             if icons::button(
                 ui,
                 live_number.is_some(),
@@ -542,8 +543,8 @@ impl App {
                 None,
             )
             .clicked()
-                && let Some(n) = live_number
-                && let Some(c) = self.list.get(&n).cloned()
+                && let Some(n) = live_number.as_deref()
+                && let Some(c) = self.list.get(n).cloned()
             {
                 if c.is_drm() {
                     self.toast("Copy-protected channels can't be recorded".into());
@@ -572,9 +573,27 @@ impl App {
                 self.previous_channel();
             }
 
+            let show = live_number.as_deref().and_then(|n| {
+                self.dvr.on_air(n).map(|p| ProgramMark {
+                    title: p.title.clone(),
+                    start: p.start,
+                    stop: p.stop,
+                })
+            });
+            let up_next = show.as_ref().and_then(|_| {
+                live_number
+                    .as_deref()
+                    .and_then(|n| self.dvr.up_next(n).map(|p| p.title.clone()))
+            });
             let track_w = (ui.available_width() - VOLUME_CLUSTER).max(48.0);
-            if let Some(behind) = timeshift_track(ui, track_w, transport.as_ref(), &mut self.scrub)
-            {
+            if let Some(behind) = program_block(
+                ui,
+                track_w,
+                transport.as_ref(),
+                show.as_ref(),
+                up_next.as_deref(),
+                &mut self.scrub,
+            ) {
                 self.playback.seek_behind(behind);
             }
 
@@ -1027,11 +1046,16 @@ impl App {
             }
         };
         if show_guide {
+            let gutter = ui.spacing().scroll.allocated_width();
+            let ruler_w = (ui.available_width() - gutter).max(1.0);
+            ui.scope(|ui| {
+                ui.set_max_width(ruler_w);
+                guide_ruler(ui, win_start, win_end, now_unix);
+            });
             egui::ScrollArea::vertical()
                 .max_height(list_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    guide_ruler(ui, win_start, win_end, now_unix);
                     for (index, c) in rows.iter().enumerate() {
                         let hits = draw_guide_row(
                             ui,
@@ -1653,151 +1677,260 @@ fn saved_recordings(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<(String, Str
     play
 }
 
-/// The rewind buffer. The right edge is live. Returns how far behind to seek.
-fn timeshift_track(
+/// One programme, drawn like a guide block. Gray is outside the rewind buffer.
+/// Returns how far behind to seek, and only for a click inside the blue.
+struct ProgramMark {
+    title: String,
+    start: i64,
+    stop: i64,
+}
+
+/// Where the blue interval and the playhead sit on one programme.
+struct ShowSpan {
+    start: i64,
+    stop: i64,
+    watch_start: i64,
+    watch_end: i64,
+    playhead: i64,
+}
+
+fn program_block(
     ui: &mut egui::Ui,
     width: f32,
     transport: Option<&crate::playback::Transport>,
+    show: Option<&ProgramMark>,
+    up_next: Option<&str>,
     scrub: &mut Option<f32>,
 ) -> Option<Duration> {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, icons::HIT), Sense::hover());
-    let Some(t) = transport else {
-        paint_track_bar(ui, bar_rect(rect, 0.0), 0.0, false);
-        return None;
+    let live = transport.is_some_and(|t| t.can_seek && !t.is_file);
+    let next_w = if live && show.is_some() && up_next.is_some() && width > 180.0 {
+        150.0
+    } else {
+        0.0
     };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, icons::HIT), Sense::hover());
+    let block = Rect::from_min_size(rect.min, vec2((width - next_w).max(4.0), rect.height()))
+        .shrink2(vec2(0.0, 4.0));
+    ui.painter()
+        .rect_filled(block, CornerRadius::same(3), Color32::from_rgb(48, 50, 56));
+    if next_w > 0.0
+        && let Some(title) = up_next
+    {
+        let next_rect = Rect::from_min_max(pos2(block.right() + 8.0, rect.top()), rect.max);
+        let galley = ui.painter().layout_no_wrap(
+            format!("Up next  {title}"),
+            FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+        ui.painter().with_clip_rect(next_rect).galley(
+            pos2(next_rect.left(), rect.center().y - galley.size().y / 2.0),
+            galley,
+            ui.visuals().weak_text_color(),
+        );
+    }
+    let t = transport?;
     if t.is_file || !t.can_seek {
-        let label = if t.paused { "Paused" } else { "Playing" };
         ui.painter().text(
-            rect.center(),
+            block.center(),
             Align2::CENTER_CENTER,
-            label,
+            if t.paused { "Paused" } else { "Playing" },
             FontId::proportional(12.0),
             ui.visuals().weak_text_color(),
         );
         return None;
     }
-    let frac = scrub.unwrap_or_else(|| playhead_frac(t.behind, t.buffered, t.at_live));
-    let (note, color) = track_note(t);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(note.clone(), FontId::proportional(12.0), color);
-    let label_w = (galley.size().x + 10.0).min(width * 0.45);
-    ui.painter()
-        .with_clip_rect(Rect::from_min_size(rect.min, vec2(label_w, rect.height())))
-        .galley(
-            pos2(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0),
-            galley,
-            color,
+    let Some(show) = show else {
+        ui.painter().text(
+            block.center(),
+            Align2::CENTER_CENTER,
+            "The guide has nothing for this channel.",
+            FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
         );
-    let bar = bar_rect(
-        Rect::from_min_max(pos2(rect.left() + label_w, rect.top()), rect.max),
-        8.0,
+        return None;
+    };
+    let now = crate::ingest::unix_now();
+    let span = show_span(show.start, show.stop, now, t.buffered, t.behind, t.at_live);
+    let x0 = x_on(&block, &span, span.watch_start);
+    let x1 = x_on(&block, &span, span.watch_end).max(x0 + 2.0);
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(x0, block.top()),
+            pos2(x1.min(block.right()), block.bottom()),
+        ),
+        CornerRadius::same(3),
+        Color32::from_rgb(48, 86, 140),
     );
-    paint_track_bar(ui, bar, frac, t.at_live && scrub.is_none());
+    paint_show_label(ui, block, show, &span, block_note(t));
+    let shown = scrub.map(|f| unix_at(&span, f)).unwrap_or(span.playhead);
+    ui.painter().vline(
+        x_on(&block, &span, shown).clamp(block.left() + 1.0, block.right() - 1.0),
+        block.y_range(),
+        Stroke::new(1.5, Color32::from_rgb(235, 70, 70)),
+    );
     let resp = ui.interact(
-        bar.expand2(vec2(0.0, 12.0)),
-        ui.scope_id().with("timeshift-track"),
+        block,
+        ui.scope_id().with("program-block"),
         Sense::click_and_drag(),
     );
     let pointer = resp
         .interact_pointer_pos()
-        .map(|p| ((p.x - bar.min.x) / bar.width().max(1.0)).clamp(0.0, 1.0));
+        .map(|p| ((p.x - block.min.x) / block.width().max(1.0)).clamp(0.0, 1.0));
     let mut seek = None;
     if resp.dragged() {
         if let Some(f) = pointer {
-            *scrub = Some(f);
+            let at = unix_at(&span, f);
+            if (span.watch_start..=span.watch_end).contains(&at) || scrub.is_some() {
+                let at = at.clamp(span.watch_start, span.watch_end);
+                *scrub = Some(frac_at(&span, at));
+            }
         }
     } else if resp.drag_stopped() {
-        let f = scrub.take().or(pointer);
-        if let Some(f) = f {
-            seek = Some(behind_for(f, t.buffered));
+        if let Some(f) = scrub.take() {
+            seek = seek_at(&span, unix_at(&span, f), now);
+        } else if resp.clicked()
+            && let Some(f) = pointer
+        {
+            seek = seek_at(&span, unix_at(&span, f), now);
         }
-    } else if resp.clicked() {
-        if let Some(f) = pointer {
-            seek = Some(behind_for(f, t.buffered));
-        }
+    } else if resp.clicked()
+        && let Some(f) = pointer
+    {
+        seek = seek_at(&span, unix_at(&span, f), now);
         *scrub = None;
     } else {
         *scrub = None;
     }
-    let hover = if frac > 0.98 {
+    let behind = match *scrub {
+        Some(f) => Duration::from_secs(now.saturating_sub(unix_at(&span, f)) as u64),
+        None if t.at_live => Duration::ZERO,
+        None => t.behind,
+    };
+    let hover = if behind < Duration::from_millis(400) {
         "Live".to_string()
     } else {
-        format!(
-            "Behind {}",
-            dvr::format_behind(behind_for(frac, t.buffered))
-        )
+        format!("Behind {}", dvr::format_behind(behind))
     };
     resp.on_hover_text(hover);
-    if t.can_seek {
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
-    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
     seek
 }
 
-fn bar_rect(area: Rect, height: f32) -> Rect {
-    Rect::from_center_size(area.center(), vec2(area.width().max(4.0), height))
-}
-
-fn paint_track_bar(ui: &egui::Ui, track: Rect, frac: f32, at_live: bool) {
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(3), Color32::from_white_alpha(28));
-    let mut played = track;
-    played.max.x = track.min.x + track.width() * frac.clamp(0.0, 1.0);
-    if played.width() > 0.5 {
-        ui.painter().rect_filled(
-            played,
-            CornerRadius::same(3),
-            Color32::from_rgb(90, 160, 235),
-        );
+fn paint_show_label(
+    ui: &egui::Ui,
+    block: Rect,
+    show: &ProgramMark,
+    span: &ShowSpan,
+    note: Option<(&str, Color32)>,
+) {
+    let weak = ui.visuals().weak_text_color();
+    let clock = FontId::proportional(11.0);
+    let start = ui
+        .painter()
+        .layout_no_wrap(dvr::format_clock(span.start), clock.clone(), weak);
+    let end = ui
+        .painter()
+        .layout_no_wrap(dvr::format_clock(span.stop), clock, weak);
+    let y = block.center().y;
+    let start_w = start.size().x;
+    let end_w = end.size().x;
+    ui.painter().galley(
+        pos2(block.left() + 6.0, y - start.size().y / 2.0),
+        start,
+        weak,
+    );
+    ui.painter().galley(
+        pos2(block.right() - 6.0 - end_w, y - end.size().y / 2.0),
+        end,
+        weak,
+    );
+    let mut left = block.left() + 6.0 + start_w + 8.0;
+    let right = block.right() - 6.0 - end_w - 8.0;
+    if let Some((text, color)) = note {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
+        if left + g.size().x < right {
+            let w = g.size().x;
+            ui.painter()
+                .galley(pos2(left, y - g.size().y / 2.0), g, color);
+            left += w + 8.0;
+        }
     }
-    let head = Color32::from_rgb(
-        if at_live { 70 } else { 230 },
-        if at_live { 190 } else { 170 },
-        if at_live { 90 } else { 50 },
+    if right - left < 12.0 {
+        return;
+    }
+    let title = ui.painter().layout_no_wrap(
+        show.title.clone(),
+        FontId::proportional(12.0),
+        Color32::WHITE,
     );
-    ui.painter().vline(
-        played.max.x.clamp(track.min.x + 1.0, track.max.x),
-        track.expand2(vec2(0.0, 3.0)).y_range(),
-        Stroke::new(2.0, head),
+    let clip = Rect::from_min_max(pos2(left, block.top()), pos2(right, block.bottom()));
+    ui.painter().with_clip_rect(clip).galley(
+        pos2(left, y - title.size().y / 2.0),
+        title,
+        Color32::WHITE,
     );
 }
 
-fn track_note(t: &crate::playback::Transport) -> (String, Color32) {
+fn block_note(t: &crate::playback::Transport) -> Option<(&'static str, Color32)> {
     if t.disk_low {
-        ("Disk almost full".into(), Color32::from_rgb(220, 90, 70))
+        Some(("Disk almost full", Color32::from_rgb(220, 90, 70)))
     } else if t.full {
-        ("Buffer full".into(), Color32::from_rgb(220, 90, 70))
+        Some(("Buffer full", Color32::from_rgb(220, 90, 70)))
     } else if t.paused {
-        ("Paused".into(), Color32::from_rgb(230, 170, 50))
-    } else if t.at_live {
-        ("Live".into(), Color32::from_rgb(70, 190, 90))
+        Some(("Paused", Color32::from_rgb(230, 170, 50)))
     } else {
-        (
-            format!("Behind {}", dvr::format_behind(t.behind)),
-            Color32::from_rgb(230, 170, 50),
-        )
+        None
     }
 }
 
-/// 0 is the oldest buffered byte, 1 is the live edge.
-fn playhead_frac(behind: Duration, buffered: Duration, at_live: bool) -> f32 {
-    if at_live || buffered.is_zero() {
-        return 1.0;
+fn show_span(
+    start: i64,
+    stop: i64,
+    now: i64,
+    buffered: Duration,
+    behind: Duration,
+    at_live: bool,
+) -> ShowSpan {
+    let stop = stop.max(start + 1);
+    let watch_end = now.clamp(start, stop);
+    let buffer_start = now.saturating_sub(buffered.as_secs() as i64);
+    let watch_start = buffer_start.clamp(start, watch_end);
+    let play_at = if at_live {
+        watch_end
+    } else {
+        now.saturating_sub(behind.as_secs() as i64)
+    };
+    ShowSpan {
+        start,
+        stop,
+        watch_start,
+        watch_end,
+        playhead: play_at.clamp(watch_start, watch_end),
     }
-    let span = buffered.as_secs_f32();
-    if span <= 0.0 {
-        return 1.0;
-    }
-    (1.0 - behind.as_secs_f32() / span).clamp(0.0, 1.0)
 }
 
-fn behind_for(frac: f32, buffered: Duration) -> Duration {
-    let span = buffered.as_secs_f32();
-    if span <= 0.0 {
-        return Duration::ZERO;
+fn unix_at(span: &ShowSpan, frac: f32) -> i64 {
+    let dur = (span.stop - span.start).max(1) as f32;
+    span.start + (frac.clamp(0.0, 1.0) * dur).round() as i64
+}
+
+fn frac_at(span: &ShowSpan, unix: i64) -> f32 {
+    let dur = (span.stop - span.start).max(1) as f32;
+    ((unix - span.start) as f32 / dur).clamp(0.0, 1.0)
+}
+
+fn x_on(block: &Rect, span: &ShowSpan, unix: i64) -> f32 {
+    block.min.x + block.width() * frac_at(span, unix)
+}
+
+/// `None` when `unix` is outside the blue interval.
+fn seek_at(span: &ShowSpan, unix: i64, now: i64) -> Option<Duration> {
+    if unix < span.watch_start || unix > span.watch_end {
+        return None;
     }
-    Duration::from_secs_f32(span * (1.0 - frac.clamp(0.0, 1.0)))
+    Some(Duration::from_secs(now.saturating_sub(unix) as u64))
 }
 
 impl eframe::App for App {
@@ -1960,17 +2093,26 @@ mod tests {
     }
 
     #[test]
-    fn the_playhead_sits_between_the_oldest_byte_and_live() {
+    fn the_blue_interval_is_the_part_you_can_watch() {
         let half_hour = Duration::from_secs(30 * 60);
-        assert_eq!(playhead_frac(Duration::ZERO, half_hour, true), 1.0);
-        assert!((playhead_frac(Duration::from_secs(15 * 60), half_hour, false) - 0.5).abs() < 0.01);
-        // More behind than the buffer reports still pins to the old end.
-        assert_eq!(
-            playhead_frac(Duration::from_secs(40 * 60), half_hour, false),
-            0.0
+        // The show started an hour before the buffer.
+        let early = show_span(0, 7_200, 3_600, half_hour, Duration::ZERO, true);
+        assert_eq!(early.watch_start, 1_800);
+        assert_eq!(early.watch_end, 3_600);
+        assert_eq!(early.playhead, 3_600);
+        // Ten minutes behind live, still inside the blue.
+        let behind = show_span(0, 7_200, 3_600, half_hour, Duration::from_secs(600), false);
+        assert_eq!(behind.playhead, 3_000);
+        assert_eq!(behind.watch_start, 1_800);
+        assert!(
+            seek_at(&behind, 1_000, 3_600).is_none(),
+            "before the buffer"
         );
-        assert_eq!(behind_for(0.5, half_hour), Duration::from_secs(15 * 60));
-        assert_eq!(behind_for(1.0, half_hour), Duration::ZERO);
+        assert!(seek_at(&behind, 5_000, 3_600).is_none(), "after live");
+        assert_eq!(
+            seek_at(&behind, 3_000, 3_600),
+            Some(Duration::from_secs(600))
+        );
     }
 
     #[test]

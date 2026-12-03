@@ -109,9 +109,20 @@ impl Dvr {
     }
 
     pub fn on_now_title(&self, guide_number: &str) -> Option<&str> {
+        self.on_air(guide_number).map(|p| p.title.as_str())
+    }
+
+    /// The programme on now for one channel.
+    pub fn on_air<'a>(&'a self, guide_number: &str) -> Option<&'a Program> {
+        self.guide.on_now(guide_number, unix_now())
+    }
+
+    /// The programme that follows the one on now.
+    pub fn up_next<'a>(&'a self, guide_number: &str) -> Option<&'a Program> {
         self.guide
-            .on_now(guide_number, unix_now())
-            .map(|p| p.title.as_str())
+            .upcoming(guide_number, unix_now(), 2)
+            .into_iter()
+            .nth(1)
     }
 
     /// Programmes overlapping `[start, end)` for one channel.
