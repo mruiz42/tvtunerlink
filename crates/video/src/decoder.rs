@@ -265,6 +265,10 @@ pub struct VideoPipeline {
     /// PTS (90 kHz) of the first keyframe fed; earlier output is open-GOP leftovers.
     first_key_pts: Option<i64>,
     seen_key: bool,
+    /// After a seek, feed the first video packet even when FFmpeg left the key
+    /// flag unset. Broadcast TS often sets that flag only on the random-access
+    /// bit, so waiting for it skips to the next flagged packet.
+    accept_unflagged: bool,
     frames_out: u64,
     errors_since_frame: u32,
     errors_total: u64,
@@ -315,6 +319,7 @@ impl VideoPipeline {
             scaler: None,
             first_key_pts: None,
             seen_key: false,
+            accept_unflagged: false,
             frames_out: 0,
             errors_since_frame: 0,
             errors_total: 0,
@@ -357,11 +362,13 @@ impl VideoPipeline {
     /// not stop playback. Errors are only for broken setups (filter graph, transfer).
     pub fn push(&mut self, pkt: &ff::Packet) -> Result<Vec<Frame>, Error> {
         if !self.seen_key {
-            if !pkt.is_key() {
+            if pkt.is_key() || self.accept_unflagged {
+                self.seen_key = true;
+                self.first_key_pts = pkt.pts();
+                self.accept_unflagged = false;
+            } else {
                 return Ok(Vec::new());
             }
-            self.seen_key = true;
-            self.first_key_pts = pkt.pts();
         }
         let mut raw = Vec::new();
         let sent = if self.inject_failures > 0 {
@@ -414,6 +421,7 @@ impl VideoPipeline {
         self.seen_key = false;
         self.first_key_pts = None;
         self.errors_since_frame = 0;
+        self.accept_unflagged = true;
     }
 
     /// End of stream: the frames still inside the decoder and the deinterlacer.

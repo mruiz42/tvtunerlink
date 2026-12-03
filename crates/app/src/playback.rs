@@ -326,8 +326,9 @@ impl Playback {
             player.request_seek(pos);
             while player.frames.try_recv().is_ok() {}
         }
+        // A fresh presenter forgets the queued pictures so they are not a timestamp
+        // jump. The picture already on screen stays until the new one is ready.
         self.presenter = Presenter::new();
-        self.shown = None;
         self.upload = None;
     }
 

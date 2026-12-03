@@ -187,6 +187,10 @@ struct Inner {
     es_kind: EsKind,
     /// Last video PTS. A keyframe borrows this, not an audio PTS.
     last_video_pts_us: Option<i64>,
+    /// Session offset of the current video PES (its payload-unit-start packet).
+    pes_session: u64,
+    /// Sequence header or H.264 SPS, if one was seen recently.
+    header_session: Option<u64>,
     /// Tail of the video elementary stream so a start code can span packets.
     video_tail: Vec<u8>,
     /// Session offset of the packet that produced `video_tail`.
@@ -261,6 +265,8 @@ impl SharedRing {
             video_pid: None,
             es_kind: EsKind::Unknown,
             last_video_pts_us: None,
+            pes_session: 0,
+            header_session: None,
             video_tail: Vec::new(),
             video_tail_session: 0,
             scan: Vec::new(),
@@ -641,6 +647,7 @@ impl Inner {
                         self.video_pid = Some(pid);
                     }
                     if self.video_pid == Some(pid) {
+                        self.pes_session = session;
                         if let Some(pts) = pts {
                             self.last_video_pts_us = Some(pts_to_us(pts));
                         }
@@ -654,8 +661,25 @@ impl Inner {
         // The random-access bit is one signal. The elementary stream is the other,
         // and `feed_video` already recorded it. Either way the PTS is the video one.
         if random && self.video_pid == Some(pid) {
-            self.push_key(session);
+            self.push_key(self.access_at(session));
         }
+    }
+
+    /// Where a seek should open so the demuxer sees a whole PES, including a
+    /// sequence header that sits a few packets before the picture.
+    fn access_at(&self, picture: u64) -> u64 {
+        let mut at = if self.pes_session <= picture {
+            self.pes_session
+        } else {
+            picture
+        };
+        if let Some(h) = self.header_session
+            && h <= picture
+            && picture - h <= 8 * 1024
+        {
+            at = at.min(h);
+        }
+        at
     }
 
     /// Scan video elementary stream for an MPEG-2 I-picture or an H.264 IDR.
@@ -688,7 +712,7 @@ impl Inner {
                 if matches!(coding, 1..=3) {
                     self.es_kind = EsKind::Mpeg2;
                     if coding == 1 {
-                        self.push_key(session);
+                        self.push_key(self.access_at(session));
                     }
                 }
                 i += 4;
@@ -696,14 +720,21 @@ impl Inner {
             }
             if matches!(marker, 0xB3 | 0xB8) && self.es_kind != EsKind::H264 {
                 self.es_kind = EsKind::Mpeg2;
+                self.header_session = Some(session);
                 i += 4;
                 continue;
             }
-            // H.264 IDR: forbidden bit clear, NAL type 5. Skipped once the stream
-            // is MPEG-2, whose slice start codes share those low bits.
-            if self.es_kind != EsKind::Mpeg2 && marker & 0x80 == 0 && marker & 0x1f == 5 {
-                self.es_kind = EsKind::H264;
-                self.push_key(session);
+            // H.264: forbidden bit clear. SPS (7) is a header; IDR (5) is the picture.
+            // Skipped once the stream is MPEG-2, whose slice start codes share those bits.
+            if self.es_kind != EsKind::Mpeg2 && marker & 0x80 == 0 {
+                let nal = marker & 0x1f;
+                if nal == 7 {
+                    self.es_kind = EsKind::H264;
+                    self.header_session = Some(session);
+                } else if nal == 5 {
+                    self.es_kind = EsKind::H264;
+                    self.push_key(self.access_at(session));
+                }
             }
             i += 3;
         }
