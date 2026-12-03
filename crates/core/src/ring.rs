@@ -367,6 +367,58 @@ impl SharedRing {
         Some(target)
     }
 
+    /// Move the playhead to `behind` before the readable edge, snapped to the
+    /// preceding keyframe. A tiny `behind` opens on the live keyframe, the same
+    /// landing as [`Self::jump_live`], and resumes. `None` when that is already
+    /// where playback is.
+    pub fn seek_behind(&self, behind: Duration) -> Option<u64> {
+        let mut g = self.lock();
+        if g.segs.is_empty() {
+            return None;
+        }
+        let edge = g.readable_end(Instant::now());
+        let floor = g.segs.front().map(|s| s.start).unwrap_or(0);
+        let go_live = behind < Duration::from_millis(400);
+        let target = if go_live {
+            g.live_open(edge)
+        } else {
+            let edge_at = g.arrived_at(edge)?;
+            let when = edge_at.checked_sub(behind).unwrap_or(edge_at);
+            // session_at can return the next write, which starts after `when`.
+            // The preceding keyframe is the newest one written at or before then.
+            let sessions: Vec<u64> = g
+                .keys
+                .iter()
+                .rev()
+                .map(|k| k.session)
+                .filter(|s| *s >= floor && *s <= edge)
+                .collect();
+            sessions
+                .into_iter()
+                .find(|s| g.arrived_at(*s).is_some_and(|at| at <= when))
+                .unwrap_or_else(|| g.session_at(when).clamp(floor, edge))
+        };
+        if target == g.playhead_session() && (go_live || g.pinned) {
+            return None;
+        }
+        if go_live {
+            g.paused = false;
+            self.owner.paused_flag.store(false, Ordering::SeqCst);
+            g.pinned = false;
+            g.origin = Origin::Tail;
+            if let Some(tail) = g.segs.back().map(|s| s.id) {
+                g.cursor = tail;
+            }
+            g.cursor_off = target;
+            g.reading = Some(g.cursor);
+            g.reading_session = target;
+        } else {
+            g.land(target);
+        }
+        self.owner.cv.notify_all();
+        Some(target)
+    }
+
     /// Where a reader or an in-player seek should start after [`Self::seek_by`] or
     /// [`Self::jump_live`].
     pub fn playhead(&self) -> u64 {
@@ -1710,6 +1762,30 @@ mod tests {
         assert_eq!(at, 188, "the keyframe, not the byte at the live edge");
         assert!(ring.status().at_live);
         assert!(ring.jump_live().is_none());
+    }
+
+    #[test]
+    fn seek_behind_lands_on_the_preceding_keyframe() {
+        let ring = SharedRing::open(
+            scratch(),
+            RingOpts::testing(Duration::from_secs(10), Duration::from_secs(60)),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        ring.write(&ts_key(0, b'A'), t0).unwrap();
+        ring.write(&ts_key(10 * 90_000, b'B'), t0 + Duration::from_secs(10))
+            .unwrap();
+        ring.write(&ts_key(20 * 90_000, b'C'), t0 + Duration::from_secs(20))
+            .unwrap();
+        ring.write(&vec![0x47u8; 80_000], t0 + Duration::from_secs(30))
+            .unwrap();
+        // 15 s before the 30 s edge is 15 s, whose preceding keyframe is 10 s.
+        let at = ring.seek_behind(Duration::from_secs(15)).expect("rewind");
+        assert_eq!(at, 188, "the 10 s keyframe");
+        assert!(!ring.status().at_live);
+        let live = ring.seek_behind(Duration::ZERO).expect("back to live");
+        assert!(live >= 188 * 2);
+        assert!(ring.status().at_live || ring.status().behind < Duration::from_secs(4));
     }
 
     #[test]

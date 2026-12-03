@@ -106,6 +106,8 @@ pub struct Transport {
     pub can_seek: bool,
     pub at_live: bool,
     pub behind: Duration,
+    /// How much of the rewind buffer is stored. Zero for a recording file.
+    pub buffered: Duration,
     pub full: bool,
     pub disk_low: bool,
     pub is_file: bool,
@@ -257,6 +259,7 @@ impl Playback {
                 can_seek: false,
                 at_live: false,
                 behind: Duration::ZERO,
+                buffered: Duration::ZERO,
                 full: false,
                 disk_low: false,
                 is_file: true,
@@ -269,6 +272,7 @@ impl Playback {
             can_seek: true,
             at_live: st.at_live,
             behind: st.behind,
+            buffered: st.buffered,
             full: st.full,
             disk_low: st.disk_low,
             is_file: false,
@@ -301,6 +305,19 @@ impl Playback {
             return false;
         };
         let Some(pos) = ring.seek_by(delta) else {
+            return false;
+        };
+        self.seek_player(pos);
+        true
+    }
+
+    /// Seek to `behind` before the live edge. False when it isn't a live buffer
+    /// or the playhead is already there.
+    pub fn seek_behind(&mut self, behind: Duration) -> bool {
+        let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
+            return false;
+        };
+        let Some(pos) = ring.seek_behind(behind) else {
             return false;
         };
         self.seek_player(pos);

@@ -95,6 +95,14 @@ impl Guide {
             .take(limit)
             .collect()
     }
+
+    /// Programmes that overlap `[start, end)`.
+    pub fn covering(&self, guide_number: &str, start: i64, end: i64) -> Vec<&Program> {
+        self.for_number(guide_number)
+            .into_iter()
+            .filter(|p| p.start < end && p.stop > start)
+            .collect()
+    }
 }
 
 /// `true` when `modified` is missing or older than [`MAX_AGE`].
@@ -364,6 +372,10 @@ mod tests {
         let next = g.upcoming("7.1", 30 * 60, 8);
         assert_eq!(next.len(), 2);
         assert_eq!(next[1].title, "Later");
+        let window = g.covering("7.1", 30 * 60, 90 * 60);
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].title, "News & Weather");
+        assert!(g.covering("7.1", 3 * 3600, 4 * 3600).is_empty());
         // 20:00 UTC is 12:00 at UTC−8, so KQED is on.
         assert_eq!(g.on_now("9.1", 20 * 3600).unwrap().title, "Noon Local");
         assert!(g.on_now("9.1", 0).is_none());

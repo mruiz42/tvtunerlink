@@ -23,6 +23,8 @@ pub struct Settings {
     /// Audio language picked last (ISO 639, e.g. `spa`), preferred on every channel.
     pub language: Option<String>,
     pub favorites_only: bool,
+    /// The empty-lineup scan prompt was answered, or a scan has finished.
+    pub scanned: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             hw_decoding: true,
             language: None,
             favorites_only: false,
+            scanned: false,
         }
     }
 }
@@ -55,6 +58,7 @@ mod tests {
             hw_decoding: false,
             language: Some("spa".into()),
             favorites_only: true,
+            scanned: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
@@ -66,5 +70,6 @@ mod tests {
         assert_eq!(s.host.as_deref(), Some("192.0.2.10"));
         assert_eq!(s.volume, 0.8);
         assert!(s.hw_decoding);
+        assert!(!s.scanned);
     }
 }

@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
@@ -109,13 +109,72 @@ impl Dvr {
     }
 
     pub fn on_now_title(&self, guide_number: &str) -> Option<&str> {
-        self.guide
-            .on_now(guide_number, unix_now())
-            .map(|p| p.title.as_str())
+        self.on_air(guide_number).map(|p| p.title.as_str())
     }
 
-    pub fn upcoming<'a>(&'a self, guide_number: &str) -> Vec<&'a Program> {
-        self.guide.upcoming(guide_number, unix_now(), 12)
+    /// The programme on now for one channel.
+    pub fn on_air<'a>(&'a self, guide_number: &str) -> Option<&'a Program> {
+        self.guide.on_now(guide_number, unix_now())
+    }
+
+    /// The programme that follows the one on now.
+    pub fn up_next<'a>(&'a self, guide_number: &str) -> Option<&'a Program> {
+        self.guide
+            .upcoming(guide_number, unix_now(), 2)
+            .into_iter()
+            .nth(1)
+    }
+
+    /// Programmes overlapping `[start, end)` for one channel.
+    pub fn programs_between<'a>(
+        &'a self,
+        guide_number: &str,
+        start: i64,
+        end: i64,
+    ) -> Vec<&'a Program> {
+        self.guide.covering(guide_number, start, end)
+    }
+
+    /// A slot for this guide number is capturing right now.
+    pub fn is_recording(&self, guide_number: &str) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.state == RecState::Recording && s.guide_number == guide_number)
+    }
+
+    /// (guide number, title) for every slot that is capturing.
+    pub fn recording_titles(&self) -> Vec<(String, String)> {
+        self.slots
+            .iter()
+            .filter(|s| s.state == RecState::Recording)
+            .map(|s| (s.guide_number.clone(), s.title.clone()))
+            .collect()
+    }
+
+    /// Stop every capture, sync the partial file, and mark the slot done.
+    ///
+    /// A slot that has not started stays scheduled. Dedicated recorders get a short
+    /// wait so `sync_all` can finish before the process exits.
+    pub fn stop_in_progress(&mut self) {
+        let ids: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|s| s.state == RecState::Recording)
+            .map(|s| s.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.finish(id);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let jobs = std::mem::take(&mut self.jobs);
+        for j in &jobs {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = j.done.recv_timeout(left);
+        }
+        self.save();
     }
 
     /// Fetch the guide once per launch, and only hit the network when the cache is old.
@@ -463,6 +522,36 @@ pub fn record_stream(
     rx
 }
 
+/// How far `now` is through a programme, 0–1. A zero-length slot stays at 0.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn program_progress(start: i64, stop: i64, now: i64) -> f32 {
+    let span = (stop - start).max(1) as f32;
+    ((now - start) as f32 / span).clamp(0.0, 1.0)
+}
+
+/// Clock only (`8:15 PM`), for the now-playing strip and the guide header.
+pub fn format_clock(unix: i64) -> String {
+    match local_tm(unix) {
+        Some(tm) => {
+            let h = tm.tm_hour;
+            let (h12, am) = match h {
+                0 => (12, "AM"),
+                1..=11 => (h, "AM"),
+                12 => (12, "PM"),
+                _ => (h - 12, "PM"),
+            };
+            format!("{}:{:02} {}", h12, tm.tm_min, am)
+        }
+        None => unix.to_string(),
+    }
+}
+
+/// Minutes and seconds, `1:05`.
+pub fn format_behind(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 /// Local wall time for the guide list. Falls back to the unix second.
 pub fn format_when(unix: i64) -> String {
     match local_tm(unix) {
@@ -509,4 +598,23 @@ fn format_tm(tm: &libc::tm) -> String {
         tm.tm_min,
         am
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_fills_the_programme() {
+        assert_eq!(program_progress(100, 200, 100), 0.0);
+        assert!((program_progress(100, 200, 150) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(program_progress(100, 200, 250), 1.0);
+        assert_eq!(program_progress(100, 100, 100), 0.0);
+    }
+
+    #[test]
+    fn behind_is_minutes_and_seconds() {
+        assert_eq!(format_behind(Duration::from_secs(65)), "1:05");
+        assert_eq!(format_behind(Duration::from_secs(9)), "0:09");
+    }
 }
