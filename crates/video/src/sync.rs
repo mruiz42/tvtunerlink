@@ -33,13 +33,14 @@ use crate::{Frame, Pcm};
 ///
 /// Sized above the HDHomeRun audio burst sawtooth (~150 ms every few seconds): a 200 ms
 /// target left troughs close enough to empty the ring that the picture briefly bridged
-/// and then skipped to catch up.
-pub const AUDIO_TARGET: Duration = Duration::from_millis(400);
+/// and then skipped to catch up. 400 ms stopped the hitch but felt laggy vs live; 300 ms
+/// still clears a 150 ms drought with margin and keeps end-to-end delay closer to before.
+pub const AUDIO_TARGET: Duration = Duration::from_millis(300);
 /// Drift control acts only outside target ± this.
-pub const AUDIO_BAND: Duration = Duration::from_millis(150);
+pub const AUDIO_BAND: Duration = Duration::from_millis(120);
 /// After a mid-stream underrun, resume once this much is buffered (a shorter hitch than
 /// waiting for a full cold-start fill).
-const REPRIME: Duration = Duration::from_millis(150);
+const REPRIME: Duration = Duration::from_millis(120);
 /// More than this buffered means we fell behind (a stall): drop back to the target.
 pub const AUDIO_CAP: Duration = Duration::from_secs(1);
 /// For this long after playback starts, audio above target + band is trimmed to that at
@@ -738,11 +739,11 @@ mod tests {
     #[test]
     fn ring_fills_to_the_target_then_plays_with_timestamps() {
         let mut r = AudioRing::new();
-        r.push(&pcm(1_000_000, 200, 0.5));
+        r.push(&pcm(1_000_000, 150, 0.5));
         let mut out = vec![1.0; 960];
         assert_eq!(r.pull(&mut out), None);
         assert!(out.iter().all(|&s| s == 0.0));
-        r.push(&pcm(1_200_000, 250, 0.5));
+        r.push(&pcm(1_150_000, 200, 0.5));
         assert_eq!(r.pull(&mut out), Some(1_000_000));
         assert!(out.iter().all(|&s| s == 0.5));
         // 480 frames = 10 ms later.
@@ -752,11 +753,11 @@ mod tests {
     #[test]
     fn a_backlog_right_after_the_start_is_trimmed_to_the_target() {
         let mut r = AudioRing::new();
-        r.push(&pcm(0, 410, 0.1));
+        r.push(&pcm(0, 310, 0.1));
         let mut out = vec![0.0; 960];
         assert_eq!(r.pull(&mut out), Some(0));
         // The probe's backlog lands just after the start: cut to target + band at once.
-        r.push(&pcm(410_000, 400, 0.1));
+        r.push(&pcm(310_000, 300, 0.1));
         let lvl = r.level();
         let high = AUDIO_TARGET + AUDIO_BAND;
         assert!(
@@ -766,11 +767,11 @@ mod tests {
         // Later (after the startup window), the same excess is left to drift control.
         let mut later = AudioRing::new();
         let mut out = vec![0.0; 960];
-        for i in 0..500 {
+        for i in 0..400 {
             later.push(&pcm(i * 10_000, 10, 0.1));
             later.pull(&mut out);
         }
-        later.push(&pcm(5_000_000, 400, 0.1));
+        later.push(&pcm(4_000_000, 300, 0.1));
         assert!(later.level() > high, "{:?}", later.level());
     }
 
@@ -789,9 +790,9 @@ mod tests {
         assert_eq!(late.pull_from(&mut out, Some(2_000_000)), Some(1_000_000));
         // After the resume skip, less than REPRIME left: keep filling.
         let mut thin = AudioRing::new();
-        thin.push(&pcm(1_000_000, 180, 0.1));
+        thin.push(&pcm(1_000_000, 150, 0.1));
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), None);
-        thin.push(&pcm(1_180_000, 80, 0.1));
+        thin.push(&pcm(1_150_000, 80, 0.1));
         assert_eq!(thin.pull_from(&mut out, Some(1_100_000)), Some(1_100_000));
     }
 
@@ -799,7 +800,7 @@ mod tests {
     fn a_mid_stream_underrun_reprimes_sooner_than_a_cold_start() {
         let mut r = AudioRing::new();
         let mut out = vec![0.0; 960];
-        r.push(&pcm(0, 400, 0.1));
+        r.push(&pcm(0, 300, 0.1));
         assert!(r.pull(&mut out).is_some());
         // Drain everything: the ring goes back to filling.
         while r.playing() {
@@ -807,7 +808,7 @@ mod tests {
         }
         assert!(!r.playing());
         // Less than a cold-start fill, but enough to reprime.
-        r.push(&pcm(5_000_000, 150, 0.1));
+        r.push(&pcm(5_000_000, 120, 0.1));
         assert_eq!(r.pull(&mut out), Some(5_000_000));
     }
 
@@ -964,7 +965,7 @@ mod tests {
         let audio = AudioOut::new();
         let t = Instant::now();
         let mut p = Presenter::new();
-        audio.push(&pcm(1_000_000, 450, 0.1));
+        audio.push(&pcm(1_000_000, 350, 0.1));
         let mut out = vec![0.0; 960];
         audio.pull(&mut out, t);
         for i in 0..4 {
