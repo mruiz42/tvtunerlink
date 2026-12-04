@@ -28,6 +28,9 @@ channel list. Recordings that are already running ask before the window closes.
   record icon while that channel is on screen. Closing the window during a recording
   asks first. Quitting stops the capture, syncs the partial file, and marks the slot
   done. A recording that has not started does not ask.
+- **Minimized**: sound keeps playing when the window is minimized, and a recording
+  of the channel on screen keeps growing. Pictures the window is not drawing are
+  dropped so the reader keeps moving through the rewind buffer.
 - **Scan**: Scan channels is in Settings and still asks before it replaces the lineup.
   The first time a connected tuner has no channels, the app offers to scan; dismissing
   that, or finishing a scan, means it won't ask again. A tuner that already has
