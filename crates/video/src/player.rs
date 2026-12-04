@@ -1070,11 +1070,13 @@ fn video_paced(
                         let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
                     }
                 }
-                FrameSend::Skipped => {
+                FrameSend::Dropped => {
+                    // Late, or the window is not drawing (minimized, hidden): keep
+                    // decoding so the demuxer, the sound, and the rewind reader move.
                     discarded.fetch_add(1, Ordering::Relaxed);
                 }
                 FrameSend::Stale => {
-                    // A seek arrived while this picture waited for the GUI.
+                    // A seek arrived before this picture reached the window.
                     discarded.fetch_add(1, Ordering::Relaxed);
                     v.discard();
                     seen = seek.epoch.load(Ordering::SeqCst);
@@ -1090,7 +1092,7 @@ enum FrameSend {
     Queued,
     /// Nobody took it in time (a hidden window, or it was already late): dropped so
     /// the sound and the stream go on.
-    Skipped,
+    Dropped,
     /// The seek epoch moved; the picture was not shown.
     Stale,
     /// The GUI dropped the frame channel, or playback was cancelled.
@@ -1108,7 +1110,14 @@ const FRAME_STUCK: Duration = Duration::from_millis(250);
 
 /// Wait while the GUI's queue is full, but never stall playback behind it: a picture
 /// that is late on the audio clock, or one the GUI hasn't made room for in
-/// [`FRAME_STUCK`], is skipped. While the sound is on hold (pause, a seek), it waits.
+/// [`FRAME_STUCK`], is dropped. While the sound is on hold (pause, a seek), it waits.
+///
+/// A hidden or minimized window stops draining the frame queue. Waiting forever here
+/// would stop this thread, the demuxer behind it, and the sound, and it would pin the
+/// rewind reader so a recording of this channel stops once the buffer is full. Not
+/// waiting at all drops pictures that are merely early (the demuxer reads about
+/// 1.5 s ahead, the queue holds about 0.5 s), which judders. Cancel and a seek still
+/// win: cancel ends the thread, and a moved seek epoch discards old pictures.
 fn send_frame_paced(
     frames: &SyncSender<Frame>,
     frame: Frame,
@@ -1139,7 +1148,7 @@ fn send_frame_paced(
                         (Some(p), Some(c)) if p < c - FRAME_LATE_US && p > c - crate::sync::JUMP
                     );
                     if late || now.saturating_duration_since(since) >= FRAME_STUCK {
-                        return FrameSend::Skipped;
+                        return FrameSend::Dropped;
                     }
                 }
                 frame = Some(back);
@@ -1177,5 +1186,77 @@ mod tests {
         assert_eq!(default_track(&tracks, Some("spa"), Some(0)), Some(0));
         assert_eq!(default_track(&tracks[..1], None, None), Some(0));
         assert_eq!(default_track(&[], None, None), None);
+    }
+
+    fn tiny_frame() -> Frame {
+        Frame {
+            width: 2,
+            height: 2,
+            y: vec![16; 4],
+            uv: vec![128; 2],
+            color: crate::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: Some(0),
+            sar: (1, 1),
+            hw: false,
+            deinterlaced: false,
+        }
+    }
+
+    /// A minimized window fills the picture queue and stops drawing. The send waits a
+    /// little (the window may just be a frame behind), then drops so the demuxer keeps
+    /// reading. Paused, it waits. A seek and cancel still win.
+    #[test]
+    fn paced_send_drops_when_the_window_stops_taking_pictures() {
+        let (tx, rx) = sync_channel(FRAME_QUEUE);
+        for _ in 0..FRAME_QUEUE {
+            tx.send(tiny_frame()).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let epoch = AtomicU64::new(0);
+        let audio = AudioOut::new();
+        let started = Instant::now();
+        let dropped = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0, &audio);
+        let waited = started.elapsed();
+        assert!(matches!(dropped, FrameSend::Dropped));
+        assert!(
+            waited >= FRAME_STUCK && waited < FRAME_STUCK * 2,
+            "waited {waited:?}"
+        );
+        // The queued pictures are still there; the dropped one was not added.
+        assert_eq!(rx.try_iter().count(), FRAME_QUEUE);
+
+        // A window one frame behind: room appears while it waits, nothing is dropped.
+        for _ in 0..FRAME_QUEUE {
+            tx.send(tiny_frame()).unwrap();
+        }
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = rx.recv();
+            rx
+        });
+        let queued = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0, &audio);
+        assert!(matches!(queued, FrameSend::Queued));
+        let rx = taker.join().unwrap();
+
+        // Paused: no drop, however long; it ends only on cancel.
+        audio.set_hold(true);
+        let c = Arc::clone(&cancel);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(FRAME_STUCK * 2);
+            c.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let closed = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0, &audio);
+        assert!(matches!(closed, FrameSend::Closed));
+        assert!(started.elapsed() >= FRAME_STUCK * 2 - Duration::from_millis(20));
+        stopper.join().unwrap();
+        audio.set_hold(false);
+        cancel.store(false, Ordering::Relaxed);
+
+        epoch.store(1, Ordering::SeqCst);
+        let stale = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0, &audio);
+        assert!(matches!(stale, FrameSend::Stale));
+        drop(rx);
     }
 }

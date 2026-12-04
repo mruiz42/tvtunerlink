@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "fake-tuner"
-version = "0.3.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
@@ -3942,7 +3942,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tvtunerlink"
-version = "0.3.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "tvtunerlink-core"
-version = "0.3.0"
+version = "0.2.0"
 dependencies = [
  "fake-tuner",
  "flate2",
@@ -4164,7 +4164,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video"
-version = "0.3.0"
+version = "0.2.0"
 dependencies = [
  "fake-tuner",
  "ffmpeg-next",
