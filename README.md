@@ -24,7 +24,7 @@ or record the show that's on.
 <p align="center">
   <img src="assets/readme/watching.png" width="920" alt="tvtunerlink playing a channel. The channel list is on the left, the picture fills the window, and the show on now sits in the bar underneath.">
   <br>
-  <em>Your channels come from your tuner. This picture uses an example lineup.</em>
+  <em>Your channels come from your tuner. The photos are public domain.</em>
 </p>
 
 ## Get started
@@ -69,6 +69,8 @@ from the current half hour.
 <p align="center">
   <img src="assets/readme/guide.png" width="920" alt="The guide open under the picture: each channel has a row of shows across the next few hours, with a red line at the current time.">
 </p>
+
+The photos are public domain ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)): a [surfer inside a wave](https://commons.wikimedia.org/wiki/File:Surfer_under_a_wave_(Unsplash).jpg) by Jeremy Bishop, and a [night match](https://commons.wikimedia.org/wiki/File:Soccer_at_night_(Unsplash).jpg) by Abigail Keenan.
 
 Double-click a show to watch that channel. Right-click it to record it once, or
 every week. The listings cover about the next three days and refresh on their own.
