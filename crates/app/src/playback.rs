@@ -170,6 +170,74 @@ pub struct Playback {
     pub opts: PlaybackOpts,
     /// Physical-pixel rect of the picture last drawn (screenshot checks).
     pub video_rect: Option<Rect>,
+    stats: Stats,
+}
+
+/// How smooth playback is, logged every [`STATS_EVERY`] while a stream plays: at debug
+/// level, or at info with `TVTUNERLINK_STATS=1` (to send from a machine that stutters).
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    last_tick: Option<Instant>,
+    /// Time between `update` calls, µs.
+    ticks: Vec<u32>,
+    /// presented, dropped, discarded, underruns at `since`.
+    base: [u64; 4],
+}
+
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+impl Stats {
+    fn tick(&mut self, now: Instant, counts: [u64; 4]) {
+        if let Some(last) = self.last_tick {
+            self.ticks.push(
+                now.saturating_duration_since(last)
+                    .as_micros()
+                    .min(u32::MAX as u128) as u32,
+            );
+        }
+        self.last_tick = Some(now);
+        // A new channel restarts the counters.
+        if counts.iter().zip(self.base).any(|(c, b)| *c < b) {
+            self.base = [0; 4];
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < STATS_EVERY {
+            return;
+        }
+        let d: Vec<u64> = counts.iter().zip(self.base).map(|(c, b)| c - b).collect();
+        self.ticks.sort_unstable();
+        let pick = |q: f64| {
+            let i = ((self.ticks.len() as f64 - 1.0) * q).round().max(0.0) as usize;
+            self.ticks.get(i).copied().unwrap_or(0) as f64 / 1000.0
+        };
+        let line = format!(
+            "playback: ui frame p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms; pictures shown {}, \
+             late {}, skipped by decoder {}; sound ran dry {} times",
+            pick(0.5),
+            pick(0.95),
+            pick(1.0),
+            d[0],
+            d[1],
+            d[2],
+            d[3]
+        );
+        if std::env::var_os("TVTUNERLINK_STATS").is_some() {
+            log::info!("{line}");
+        } else {
+            log::debug!("{line}");
+        }
+        self.ticks.clear();
+        self.since = Some(now);
+        self.base = counts;
+    }
+
+    /// Nothing playing: the next stream starts a fresh period.
+    fn idle(&mut self) {
+        self.since = None;
+        self.last_tick = None;
+        self.ticks.clear();
+    }
 }
 
 impl Playback {
@@ -192,6 +260,7 @@ impl Playback {
             reload_lineup: false,
             opts,
             video_rect: None,
+            stats: Stats::default(),
         }
     }
 
@@ -652,6 +721,7 @@ impl Playback {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let Some(s) = &mut self.session else {
+            self.stats.idle();
             return;
         };
         // The tuner's answer.
@@ -716,6 +786,7 @@ impl Playback {
             }
         }
         let Some(player) = &s.player else {
+            self.stats.idle();
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         };
@@ -762,6 +833,15 @@ impl Playback {
                 Err(_) => break,
             }
         }
+        self.stats.tick(
+            now,
+            [
+                self.presenter.picker.presented,
+                self.presenter.picker.dropped,
+                player.frames_discarded(),
+                self.out.underruns(),
+            ],
+        );
         if let Some(f) = self.presenter.tick(&self.out, now, 8_000) {
             if self.state.phase() == &Phase::Starting {
                 self.state.on(Input::FirstFrame, now);

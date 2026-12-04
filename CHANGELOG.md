@@ -13,10 +13,13 @@ still has to be open for a recording to run.
   playback stays about 1.5 seconds behind the newest bytes. The buffer is deleted
   when you change channel or stop, and it won't grow if the disk would drop under
   1 GB free.
-- **Minimized**: sound keeps playing when the window is minimized, and a recording
-  of the channel on screen keeps growing. Pictures the window is not drawing are
-  dropped so the reader keeps moving through the rewind buffer. A recording that
-  has not started still waits for the window.
+- **Minimized**: sound keeps playing when the window is minimized, recordings keep
+  growing, and scheduled recordings start and stop on time. Pictures are only
+  skipped when they're already late or the window hasn't taken one for 250 ms, so
+  playback stays smooth while the window is visible; the hidden window's backlog is
+  dropped when it comes back instead of resyncing the sound.
+- **Smoother playback**: the channel list, bar and guide look up listings through a
+  per-channel index instead of scanning the whole guide every frame.
 - **Controls**: two rows. The top row is the current program, full width, from its
   start clock to its end clock, with the title inside. Blue is the rewind buffer
   (what you can watch or rewatch); gray is the rest of the show. A line marks
