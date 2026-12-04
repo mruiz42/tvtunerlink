@@ -4,7 +4,7 @@
 
 The first release after 0.1.0: rewind, recording, and a program guide. Draft notes
 for 0.1.1 and 0.3.0 were never released on their own, so they ship here. The app
-still has to be open for a recording to run.
+still has to be running for a recording to run. A minimized window is enough.
 
 - **Rewind**: the last 30 minutes of the channel you're watching, as short files
   deleted from the front once the window is full. Space pauses (the buffer keeps
@@ -13,10 +13,14 @@ still has to be open for a recording to run.
   playback stays about 1.5 seconds behind the newest bytes. The buffer is deleted
   when you change channel or stop, and it won't grow if the disk would drop under
   1 GB free.
-- **Minimized**: sound keeps playing when the window is minimized, and a recording
-  of the channel on screen keeps growing. Pictures the window is not drawing are
-  dropped so the reader keeps moving through the rewind buffer. A recording that
-  has not started still waits for the window.
+- **Picture**: the channel list no longer scans every listing on every frame, and
+  a full picture queue is retried every 3 ms instead of 30 ms. A picture that is
+  already late, or that the window has not taken for 250 ms, is skipped, so
+  minimizing does not stop the sound. Coming back drops the pictures from while
+  it was hidden instead of treating them as a timestamp jump.
+- **Minimized**: playback, the recording schedule, and progress saves keep running
+  while the window is minimized. Sound keeps playing, a recording of the channel
+  on screen keeps growing, and a scheduled recording starts and stops on time.
 - **Controls**: two rows. The top row is the current program, full width, from its
   start clock to its end clock, with the title inside. Blue is the rewind buffer
   (what you can watch or rewatch); gray is the rest of the show. A line marks

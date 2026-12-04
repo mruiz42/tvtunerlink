@@ -427,3 +427,75 @@ fn a_window_that_stops_drawing_keeps_sound_and_stream_going() {
     assert!(lag.abs() < 100_000, "{lag}");
     assert!(r.stopped().is_none(), "{:?}", r.stopped());
 }
+
+/// M1 for the disk-backed player (live TV through the rewind buffer, and recordings):
+/// it used to wait for the GUI to take each picture, so a minimized window stalled the
+/// demuxer and the sound ran dry.
+#[test]
+fn a_hidden_window_does_not_stall_disk_playback() {
+    let Some(clip) = common::clip("mpeg2_1080i_ac3_51.ts") else {
+        return;
+    };
+    let audio = Arc::new(AudioOut::new());
+    let player = Player::start_shift(
+        move |_io| {
+            let f = std::fs::File::open(&clip)?;
+            Ok(Box::new(f) as Box<dyn video::player::ReadSeek>)
+        },
+        Arc::new(AtomicBool::new(false)),
+        audio.clone(),
+        PlayerOpts::default(),
+    );
+    let sink = Sink::start(audio.clone());
+    let mut r = Run {
+        token: CancelToken::new(),
+        player,
+        audio,
+        sink,
+        presenter: Presenter::new(),
+        shown: Vec::new(),
+        events: Vec::new(),
+        started: Instant::now(),
+    };
+    r.run_for(Duration::from_secs(2));
+    assert!(r.audio.playing());
+    let first = r.shown.last().expect("pictures before hiding");
+    let lag0 = r.audio.clock.now(first.at).unwrap() - first.pts;
+    eprintln!(
+        "disk: before hiding {} shown, {} dropped, picture {lag0} µs behind, worst gap {:?}",
+        r.shown.len(),
+        r.presenter.picker.dropped,
+        r.worst_gap_after(Duration::from_millis(1000))
+    );
+    // Hidden for 4 s: nobody takes frames.
+    let end = Instant::now() + Duration::from_secs(4);
+    let (mut polls, mut alive) = (0u32, 0u32);
+    let mut last = r.audio.clock.now(Instant::now());
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = r.audio.clock.now(Instant::now());
+        polls += 1;
+        if r.audio.playing() && now.is_some() && now != last {
+            alive += 1;
+        }
+        last = now;
+    }
+    eprintln!(
+        "disk: sound alive in {alive}/{polls} polls while hidden; {} frames discarded",
+        r.player.frames_discarded()
+    );
+    assert!(alive * 100 >= polls * 95, "sound stalled: {alive}/{polls}");
+    assert!(r.player.frames_discarded() > 50);
+    // Restored: pictures follow the sound again.
+    let shown_before = r.shown.len();
+    r.run_for(Duration::from_secs(1));
+    assert!(
+        r.shown.len() - shown_before > 20,
+        "no pictures after restore"
+    );
+    let last = r.shown.last().expect("frames after restore");
+    let lag = r.audio.clock.now(last.at).unwrap() - last.pts;
+    assert!(lag.abs() < 100_000, "picture {lag} µs off the sound");
+    // Pictures were dropped as late, not taken for a new timeline (no audio flush).
+    assert_eq!(r.presenter.resets, 0);
+}

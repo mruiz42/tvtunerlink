@@ -361,6 +361,7 @@ impl Player {
         let mut threads = Vec::new();
         let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
         let o = opts.clone();
+        let clock = Arc::clone(&audio);
         let seek_d = Arc::clone(&seek);
         threads.push(spawn("tv-demux", move || {
             while paused.load(Ordering::Relaxed) {
@@ -397,7 +398,7 @@ impl Player {
         let d = discarded.clone();
         let seek_v = Arc::clone(&seek);
         threads.push(spawn("tv-video", move || {
-            video_paced(setup_rx, seek_v, frame_tx, ev_tx, c, opts, d)
+            video_paced(setup_rx, seek_v, frame_tx, ev_tx, c, opts, d, clock)
         }));
         Self {
             discarded,
@@ -996,6 +997,7 @@ fn apply_seek(d: &mut Demuxer, audio: &AudioOut, adec: &mut Option<AudioDecoder>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_paced(
     setup: Receiver<(Codec, Option<ff::codec::Parameters>)>,
     seek: Arc<SeekCtrl>,
@@ -1004,6 +1006,7 @@ fn video_paced(
     cancel: Arc<AtomicBool>,
     opts: PlayerOpts,
     discarded: Arc<AtomicU64>,
+    audio: Arc<AudioOut>,
 ) {
     let Ok((codec, params)) = setup.recv() else {
         return;
@@ -1060,20 +1063,18 @@ fn video_paced(
             continue;
         }
         for f in out {
-            match send_frame_paced(&frames, f, &cancel, &seek.epoch, seen) {
+            match send_frame_paced(&frames, f, &cancel, &seek.epoch, seen, &audio) {
                 FrameSend::Queued => {
                     if first {
                         first = false;
                         let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
                     }
                 }
-                FrameSend::Dropped => {
-                    // The window is not drawing (minimized, hidden). Keep decoding so
-                    // the demuxer, the sound, and the rewind reader keep moving.
+                FrameSend::Skipped => {
                     discarded.fetch_add(1, Ordering::Relaxed);
                 }
                 FrameSend::Stale => {
-                    // A seek arrived before this picture reached the window.
+                    // A seek arrived while this picture waited for the GUI.
                     discarded.fetch_add(1, Ordering::Relaxed);
                     v.discard();
                     seen = seek.epoch.load(Ordering::SeqCst);
@@ -1087,38 +1088,64 @@ fn video_paced(
 
 enum FrameSend {
     Queued,
-    /// The window was not taking pictures, so this one was dropped.
-    Dropped,
+    /// Nobody took it in time (a hidden window, or it was already late): dropped so
+    /// the sound and the stream go on.
+    Skipped,
     /// The seek epoch moved; the picture was not shown.
     Stale,
     /// The GUI dropped the frame channel, or playback was cancelled.
     Closed,
 }
 
-/// Hand the picture to the window, or drop it when the window is not taking any.
-///
-/// A hidden or minimized window stops draining the frame queue. Waiting here would
-/// stop this thread, the demuxer behind it, and the sound, and it would pin the
-/// rewind reader so a recording of this channel stops once the buffer is full.
-/// Cancel and a seek still win over a drop: cancel ends the thread, and a moved
-/// seek epoch discards the decoder's old pictures.
+/// How often a full frame queue is retried. Pictures are due every 16.7 ms at 60 fps;
+/// a long nap here leaves the GUI short of decoded pictures.
+const FRAME_RETRY: Duration = Duration::from_millis(3);
+/// A picture this far behind the sound would only be dropped by the GUI.
+const FRAME_LATE_US: i64 = 50_000;
+/// The GUI took nothing for this long while the sound plays: it isn't looking
+/// (minimized or hidden). Drop instead of stalling the demuxer, which feeds the audio.
+const FRAME_STUCK: Duration = Duration::from_millis(250);
+
+/// Wait while the GUI's queue is full, but never stall playback behind it: a picture
+/// that is late on the audio clock, or one the GUI hasn't made room for in
+/// [`FRAME_STUCK`], is skipped. While the sound is on hold (pause, a seek), it waits.
 fn send_frame_paced(
     frames: &SyncSender<Frame>,
     frame: Frame,
     cancel: &AtomicBool,
     epoch: &AtomicU64,
     seen: u64,
+    audio: &AudioOut,
 ) -> FrameSend {
-    if cancel.load(Ordering::Relaxed) {
-        return FrameSend::Closed;
-    }
-    if epoch.load(Ordering::SeqCst) != seen {
-        return FrameSend::Stale;
-    }
-    match frames.try_send(frame) {
-        Ok(()) => FrameSend::Queued,
-        Err(TrySendError::Disconnected(_)) => FrameSend::Closed,
-        Err(TrySendError::Full(_)) => FrameSend::Dropped,
+    let mut frame = Some(frame);
+    let since = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return FrameSend::Closed;
+        }
+        if epoch.load(Ordering::SeqCst) != seen {
+            return FrameSend::Stale;
+        }
+        match frames.try_send(frame.take().expect("frame waiting")) {
+            Ok(()) => return FrameSend::Queued,
+            Err(TrySendError::Disconnected(_)) => return FrameSend::Closed,
+            Err(TrySendError::Full(back)) => {
+                let now = Instant::now();
+                if !audio.held() {
+                    // Far behind is not late but a new timeline (a splice, a loop):
+                    // the presenter resynchronises on those, so they are kept.
+                    let late = matches!(
+                        (back.pts_us, audio.clock.now(now)),
+                        (Some(p), Some(c)) if p < c - FRAME_LATE_US && p > c - crate::sync::JUMP
+                    );
+                    if late || now.saturating_duration_since(since) >= FRAME_STUCK {
+                        return FrameSend::Skipped;
+                    }
+                }
+                frame = Some(back);
+                std::thread::sleep(FRAME_RETRY);
+            }
+        }
     }
 }
 
@@ -1150,50 +1177,5 @@ mod tests {
         assert_eq!(default_track(&tracks, Some("spa"), Some(0)), Some(0));
         assert_eq!(default_track(&tracks[..1], None, None), Some(0));
         assert_eq!(default_track(&[], None, None), None);
-    }
-
-    fn tiny_frame() -> Frame {
-        Frame {
-            width: 2,
-            height: 2,
-            y: vec![16; 4],
-            uv: vec![128; 2],
-            color: crate::ColorSpace::Bt709,
-            full_range: false,
-            pts_us: Some(0),
-            sar: (1, 1),
-            hw: false,
-            deinterlaced: false,
-        }
-    }
-
-    /// A minimized window fills the picture queue and stops drawing. The send must
-    /// return at once as a drop so the demuxer keeps reading. A seek still wins.
-    #[test]
-    fn paced_send_drops_a_full_queue_and_a_seek_still_wins() {
-        let (tx, rx) = sync_channel(FRAME_QUEUE);
-        for _ in 0..FRAME_QUEUE {
-            tx.send(tiny_frame()).unwrap();
-        }
-        let cancel = AtomicBool::new(false);
-        let epoch = AtomicU64::new(0);
-        let started = Instant::now();
-        let dropped = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "a full window queue must not wait"
-        );
-        assert!(matches!(dropped, FrameSend::Dropped));
-        // The queued pictures are still there; the dropped one was not added.
-        assert_eq!(rx.try_iter().count(), FRAME_QUEUE);
-
-        epoch.store(1, Ordering::SeqCst);
-        let stale = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
-        assert!(matches!(stale, FrameSend::Stale));
-
-        cancel.store(true, Ordering::Relaxed);
-        epoch.store(0, Ordering::SeqCst);
-        let closed = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
-        assert!(matches!(closed, FrameSend::Closed));
     }
 }

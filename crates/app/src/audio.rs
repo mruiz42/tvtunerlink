@@ -139,6 +139,7 @@ fn audio_thread(out: Arc<AudioOut>, shared: Arc<Shared>, error: Arc<Mutex<Option
         Err(e) => {
             log::warn!("no audio output: {e}");
             *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+            silent_clock(&out, &shared);
             return;
         }
     };
@@ -180,6 +181,33 @@ fn audio_thread(out: Arc<AudioOut>, shared: Arc<Shared>, error: Arc<Mutex<Option
     }
     if let Some((_, done)) = playing {
         done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// No sound device: take the decoded audio away in real time anyway, silently. Without
+/// a reader the audio ring fills up, the disk-backed player waits for room, and the
+/// picture freezes; with this the clock runs and the picture plays.
+fn silent_clock(out: &AudioOut, shared: &Shared) {
+    out.clock.set_latency(Duration::ZERO);
+    out.clock.set_period(Duration::from_millis(250));
+    let step = Duration::from_millis(10);
+    let mut buf = Vec::new();
+    let mut due = Instant::now();
+    while !shared.stop.load(Ordering::Relaxed) {
+        due += step;
+        if let Some(w) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(w);
+        } else {
+            // Fell behind (a suspended machine): don't race to catch up.
+            due = Instant::now();
+        }
+        let rate = match out.rate() {
+            0 => 48_000,
+            r => r,
+        };
+        let frames = (rate as usize / 100).max(1);
+        buf.resize(frames * 2, 0.0);
+        out.pull(&mut buf, Instant::now());
     }
 }
 

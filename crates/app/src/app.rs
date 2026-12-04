@@ -2822,6 +2822,44 @@ fn seek_at(span: &ShowSpan, unix: i64, now: i64) -> Option<Duration> {
 }
 
 impl eframe::App for App {
+    /// Everything that isn't drawing: playback, the recording schedule, progress saves.
+    /// eframe calls this before each `ui`, and on its own (about ten times a second)
+    /// while the window is minimized or hidden, so sound keeps playing and recordings
+    /// still start and finish.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.connect.is_some() {
+            return;
+        }
+        self.poll_jobs();
+        if let Some(n) = self.autoplay.take_if(|_| self.list.len_all() > 0) {
+            self.play(&n);
+        }
+        let vol = if self.settings.muted {
+            0.0
+        } else {
+            self.settings.volume
+        };
+        self.playback.audio.set_volume(vol);
+        let now = Instant::now();
+        self.playback.update(ctx, now);
+        if self.playback.take_lineup_reload() {
+            self.reload_lineup(ctx);
+        }
+        if !self.playback.has_pending() {
+            self.stepping = false;
+        }
+        self.playback.set_audio_delay(self.settings.audio_delay_ms);
+        for msg in self.tick_dvr(ctx) {
+            self.toast(msg);
+        }
+        if let Some(id) = self.playback.file_needs_index()
+            && let Some(ix) = self.dvr.index(id)
+        {
+            self.playback.attach_index(id, ix);
+        }
+        self.save_progress(false);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(c) = &mut self.connect {
@@ -2832,35 +2870,8 @@ impl eframe::App for App {
             self.maybe_screenshot(&ctx);
             return;
         }
-        self.poll_jobs();
-        if let Some(n) = self.autoplay.take_if(|_| self.list.len_all() > 0) {
-            self.play(&n);
-        }
         self.handle_keys(&ctx);
-        let vol = if self.settings.muted {
-            0.0
-        } else {
-            self.settings.volume
-        };
-        self.playback.audio.set_volume(vol);
         let now = Instant::now();
-        self.playback.update(&ctx, now);
-        if self.playback.take_lineup_reload() {
-            self.reload_lineup(&ctx);
-        }
-        if !self.playback.has_pending() {
-            self.stepping = false;
-        }
-        self.playback.set_audio_delay(self.settings.audio_delay_ms);
-        for msg in self.tick_dvr(&ctx) {
-            self.toast(msg);
-        }
-        if let Some(id) = self.playback.file_needs_index()
-            && let Some(ix) = self.dvr.index(id)
-        {
-            self.playback.attach_index(id, ix);
-        }
-        self.save_progress(false);
         // Full screen: only the picture, until the mouse moves.
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             self.last_pointer_move = now;

@@ -61,6 +61,12 @@ const LEVEL_AVERAGE: Duration = Duration::from_secs(8);
 const DRIFT_EVERY: u64 = 1000;
 /// Timestamps further than this from the clock mean a discontinuity.
 pub const JUMP: i64 = 2_000_000;
+/// The GUI normally ticks every display refresh; a longer pause means it was hidden.
+const TICK_GAP: Duration = Duration::from_millis(300);
+/// How far before the last shown picture the backlog of a hidden window may start.
+const STALE_MARGIN: i64 = 1_000_000;
+/// How long after the window returns its backlog is still being drained.
+const STALE_FOR: Duration = Duration::from_secs(3);
 /// Without any PCM this long after the first picture, video runs on the wall clock.
 pub const AUDIO_WAIT: Duration = Duration::from_millis(1500);
 
@@ -94,6 +100,8 @@ pub struct AudioRing {
     avg_frames: f64,
     /// Sample frames dropped / repeated by drift control (for stats and tests).
     pub dropped: u64,
+    /// Times the ring ran dry while playing (a hitch in the sound).
+    pub underruns: u64,
     pub repeated: u64,
 }
 
@@ -117,6 +125,7 @@ impl AudioRing {
             resume_done: false,
             avg_frames: 0.0,
             dropped: 0,
+            underruns: 0,
             repeated: 0,
         }
     }
@@ -234,8 +243,9 @@ impl AudioRing {
     /// are skipped first (at most [`RESUME_SKIP_MAX`]), so the sound picks up where the
     /// picture's bridge clock already is, instead of stepping the clock back.
     pub fn pull_from(&mut self, out: &mut [f32], resume_pts: Option<i64>) -> Option<i64> {
-        if self.frames == 0 {
+        if self.frames == 0 && !self.filling {
             self.filling = true;
+            self.underruns += 1;
         }
         if self.filling
             && !self.resume_done
@@ -282,6 +292,7 @@ impl AudioRing {
             let Some(c) = self.chunks.front_mut() else {
                 out[i..].fill(0.0);
                 self.filling = true;
+                self.underruns += 1;
                 break;
             };
             out[i] = c.samples[c.pos];
@@ -532,6 +543,11 @@ impl AudioOut {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Times the sound ran dry mid-stream since this channel started.
+    pub fn underruns(&self) -> u64 {
+        self.ring().underruns
+    }
+
     /// (dropped, repeated) sample frames by drift control.
     pub fn drift_stats(&self) -> (u64, u64) {
         let r = self.ring();
@@ -638,6 +654,20 @@ impl FramePicker {
         best
     }
 
+    /// Drop queued frames whose PTS is in `[lo, hi)` (counted as dropped).
+    pub fn drop_between(&mut self, lo: i64, hi: i64) -> usize {
+        let mut n = 0;
+        while let Some(p) = self.head_pts()
+            && p >= lo
+            && p < hi
+        {
+            self.queue.pop_front();
+            self.dropped += 1;
+            n += 1;
+        }
+        n
+    }
+
     /// Microseconds until the next frame is due at `clock` (for scheduling a repaint).
     pub fn next_due_in(&self, clock: i64) -> Option<i64> {
         self.head_pts().map(|p| (p - clock).max(0))
@@ -667,6 +697,9 @@ pub struct Presenter {
     last_clock: Option<(i64, Instant)>,
     /// The current bridge started at a timestamp jump (no audio to line up with).
     bridge_from_jump: bool,
+    /// After the GUI stopped ticking (minimized), pictures with PTS in `[lo, hi)` are
+    /// the backlog from while nobody looked: late, not a new timeline. Until the instant.
+    stale: Option<(i64, i64, Instant)>,
     pub resets: u64,
 }
 
@@ -687,6 +720,7 @@ impl Presenter {
             shown_any: false,
             last_clock: None,
             bridge_from_jump: false,
+            stale: None,
             resets: 0,
         }
     }
@@ -762,6 +796,23 @@ impl Presenter {
             }
             return None;
         };
+        // Back from a gap in the ticks (a minimized window): the queued pictures are from
+        // before it and far behind the sound. Drop them as late; they are not a jump.
+        if self.mode == ClockMode::Audio
+            && let Some((left, at)) = self.last_clock
+            && now.saturating_duration_since(at) > TICK_GAP
+        {
+            self.stale = Some((left - STALE_MARGIN, clock, now + STALE_FOR));
+        }
+        if let Some((lo, hi, until)) = self.stale {
+            let n = self.picker.drop_between(lo, hi - slack_us);
+            if n > 0 {
+                log::debug!("dropped {n} pictures from while the window was hidden");
+            }
+            if now > until || self.picker.head_pts().is_some_and(|h| h >= hi - slack_us) {
+                self.stale = None;
+            }
+        }
         // A jump in the timestamps (splice, loop): start over on the new timeline.
         if let Some(head) = self.picker.head_pts()
             && (head - clock).abs() > JUMP

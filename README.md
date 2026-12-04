@@ -14,8 +14,8 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
   preceding keyframe and play from there at normal speed. Live sits about a second
   and a half behind the broadcast. If the buffer fills while paused, it stops and
   says "Buffer full" rather than erasing where you paused. It also stops growing if
-  the disk would drop under 1 GB free. Minimizing the window keeps the sound playing,
-  and a recording of the channel on screen keeps growing.
+  the disk would drop under 1 GB free. Minimizing the window keeps the sound
+  playing, and a recording keeps going, including one that is scheduled to start.
 - **Controls** under the picture are two rows. The top row is the current program,
   full width. Blue is the part you can watch or rewatch; the rest is gray. Click or
   drag inside the blue to seek; it lands on a keyframe. The bottom row holds the
