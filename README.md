@@ -1,155 +1,161 @@
+<div align="center">
+
+<img src="assets/tvtunerlink.png" width="88" alt="tvtunerlink icon">
+
 # tvtunerlink
 
-A fast, native desktop app for watching live TV from an **HDHomeRun** network tuner, on
-macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
+Live TV from your HDHomeRun, right on your computer.
+
+Pick a channel and you're watching. Pause, jump back, open the guide,
+or record the show that's on.
+
+[![Latest release](https://img.shields.io/github/v/release/mruiz42/tvtunerlink?label=release&color=2ea44f)](https://github.com/mruiz42/tvtunerlink/releases)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111)](https://github.com/mruiz42/tvtunerlink/releases)
+[![Linux](https://img.shields.io/badge/Linux-x86__64-f05a28)](https://github.com/mruiz42/tvtunerlink/releases)
+[![Windows](https://img.shields.io/badge/Windows-x86__64-0078d4)](https://github.com/mruiz42/tvtunerlink/releases)
+
+</div>
 
 > **Unofficial.** tvtunerlink is an independent project. It is not affiliated with,
-> endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
-> Inc., used here only to describe compatibility.
+> endorsed by, or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
+> Inc., used here only to say which tuners the app works with.
 
-## Features (0.2)
-- **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
-  series of short files; the oldest is deleted when the window is full, so the cap
-  holds on any filesystem. Space pauses. Left and Right jump about 10 seconds to the
-  preceding keyframe and play from there at normal speed. Live sits about a second
-  and a half behind the broadcast. If the buffer fills while paused, it stops and
-  says "Buffer full" rather than erasing where you paused. It also stops growing if
-  the disk would drop under 1 GB free. Minimizing the window keeps the sound playing,
-  a recording of the channel on screen keeps growing, and scheduled recordings still
-  start and stop.
-- **Controls** under the picture are two rows. The top row is the current program,
-  full width. Blue is the part you can watch or rewatch; the rest is gray. Click or
-  drag inside the blue to seek; it lands on a keyframe. The bottom row holds the
-  buttons in groups: stop, pause, ±10 seconds and a **LIVE** badge (red at live; when
-  behind it reads **−1:05 Go live** and a click returns to live), then **CH** up and
-  down with **Last** (the channel you came from), then **Record**. Next comes the
-  channel playing and what's on next. On the right are **Guide**, **Recordings**,
-  mute, volume, the audio track menu and full screen. Settings is a gear in the top
-  right; About and Change tuner are inside it.
-- **Guide** (G) opens a drawer above the controls, the width of the window: every
-  channel against time from the current half hour, as many hours as fit. Listings
-  come from SiliconDust (about 3 days, no account upgrade), cached until they're
-  older than 12 hours. Double-click a program to watch that channel; right-click it
-  to record once or every week. If the guide can't be fetched, live TV still works.
-  Esc or the button again closes the drawer.
-- **Record** takes the program on now: it is named after the show and stops when the
-  guide says the show ends (2 minutes late). With no guide data it records an hour.
-  The channel you're watching shares that capture; another channel needs a free tuner
-  and will not kick you off the one you just started. A scheduled slot starts 30
-  seconds early. On that channel the Record button reads **Stop recording**: one
-  click stops it and keeps the file. The channel row shows a red dot. Closing the
-  window asks before it stops the capture. Quitting misses a slot that has not
-  started.
-- **Recordings** is the drawer's other tab, in three parts: Recording now, Upcoming
-  and Finished. Each row has the channel, title, date and time, length, size and
-  status. The header shows the count, the space used and the space free. **Stop**
-  while it records, **Cancel** before it starts, and **Play** once it's done. While
-  a recording plays, the top row is the whole file: click or drag anywhere to jump
-  (the time under the pointer shows first); ← / → move 10 seconds and Home goes to
-  the start. It reads Paused, Finished, or Indexing… for a moment on an older file.
-  The LIVE badge turns into **Back to live**. A partly watched show offers
-  **Resume 23:10** and **Start over**. **Delete** asks first, then removes the file.
-- **Channel list** rows show the number, name, what's on now, HD and a star. The
-  codec is in the row's hover text.
-- **Channel scan** lives in Settings. The first time a tuner has no channels, the app
-  asks once whether to scan. A scan that is already running shows its percent in the
-  top bar.
+<p align="center">
+  <img src="assets/readme/watching.png" width="920" alt="tvtunerlink playing a channel. The channel list is on the left, the picture fills the window, and the show on now sits in the bar underneath.">
+  <br>
+  <em>Your channels come from your tuner. The photos are public domain.</em>
+</p>
 
-## Features (0.1.x)
-- **Connect by IP** (or `host:port`): no network discovery needed, so it works over a
-  VPN or across subnets. The address is remembered.
-- **Channel list** from the tuner, with HD and codec tags, search, and favorites (the
-  star is stored on the tuner) with a favorites-only filter.
-- **Live playback in the window**: MPEG-2 and H.264 video, AC-3 audio (5.1 mixed down to
-  stereo), hardware video decoding where the graphics card supports it, software
-  otherwise, and deinterlacing to full field rate (1080i/480i → 59.94 fps).
-- **Lip sync**: the picture follows the sound card's clock. An *Audio delay* setting
-  helps with Bluetooth or AirPlay speakers.
-- **Audio tracks**: switch language or described video (key `A`).
-- Clear messages for *tuning*, *no signal*, *both tuners in use* (with what each tuner is
-  showing, retried automatically) and *stream lost* (retried).
-- **Channel scan** (Settings → *Scan channels*): pick Antenna or Cable, confirm, and watch
-  progress and channels found; stop it if needed; the list reloads at the end. A scan
-  replaces the tuner's lineup and stops everything playing on the tuner, so the app asks
-  first. The first time a tuner has no channels, the app offers to scan.
-- Launch opens the channel list; nothing plays until you pick a channel, so no tuner is
-  taken that a recording elsewhere might need.
+<p align="center">
+  <img src="assets/readme/guide.png" width="920" alt="The guide open under the picture: each channel has a row of shows across the next few hours, with a red line at the current time.">
+</p>
 
-Captions, discovery across the LAN, a background recording service, series passes,
-the paid 14-day guide, and copy-protected channels are not in this release.
+The photos are public domain ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)): a [surfer inside a wave](https://commons.wikimedia.org/wiki/File:Surfer_under_a_wave_(Unsplash).jpg) by Jeremy Bishop, and a [night match](https://commons.wikimedia.org/wiki/File:Soccer_at_night_(Unsplash).jpg) by Abigail Keenan.
+
+## Get started
+
+1. [Download](https://github.com/mruiz42/tvtunerlink/releases) the app for your computer.
+2. Type the tuner's address. That's the IP address on the tuner's screen, or in the
+   SiliconDust app. The address is remembered.
+3. Pick a channel. Nothing plays until you do, so the app won't take a tuner that
+   something else might need.
+
+It works on a normal home network, and also when you type an address on another
+subnet or over a VPN.
+
+## Watch
+
+- The list shows the channel number, the name, and what's on right now. Star a
+  channel to keep it as a favorite. The star is saved on the tuner. **Favorites**
+  shows only those.
+- Search the list by number or name.
+- Pause with the button or the Space bar. Left and Right jump about 10 seconds.
+  You can go back through roughly the last 30 minutes of the channel you're on.
+- The bar under the picture is the show that's on. Blue is the part you can still
+  watch. Click or drag inside the blue to jump back.
+- The red **LIVE** badge means you're caught up. When you're behind, it shows how
+  far, and a click returns you to live.
+- **Last** goes back to the channel you came from. The up and down arrows move
+  through the list.
+- Switch the audio language from the menu on the right, or press A.
+- Sound keeps playing if you minimize the window. A recording of the channel you're
+  watching keeps going, and a scheduled recording still starts and stops.
+- If both tuners are already in use, the app tells you what each one is doing and
+  tries again on its own. A weak signal and a lost stream are explained the same way.
+- A channel the tuner marks as copy-protected is shown, and won't play.
+- The first time a tuner has no channels, the app asks if you want to scan. You can
+  also scan later from Settings.
+
+## Guide
+
+Press **Guide**, or the G key. Every channel lines up against the clock, starting
+from the current half hour.
+
+Double-click a show to watch that channel. Right-click it to record it once, or
+every week. The listings cover about the next three days and refresh on their own.
+You don't need an account. If the guide can't be loaded, live TV still works.
+
+Esc, or the Guide button again, closes it.
+
+## Record
+
+**Record** takes the show that's on now, names it after the show, and stops when
+the guide says the show ends. On that channel the button changes to **Stop
+recording**, and the channel row gets a red dot. One click stops it and keeps
+what was recorded.
+
+**Recordings**, the other tab in the same drawer, is split into what's recording
+now, what's coming up, and what's finished.
+
+- Stop a recording that's in progress. The file so far is kept.
+- Cancel one that hasn't started.
+- Play a finished one. If you left partway through, **Resume** picks up there, and
+  **Start over** begins at the beginning.
+- While a recording plays, the bar covers the whole file. Click or drag to jump.
+  **Back to live** returns you to the tuner.
+- Delete asks first.
+
+The app has to be running for a recording to start. Minimizing the window is fine:
+a scheduled recording still starts and stops. Quitting misses one that hasn't
+started. Closing the window while something is recording asks first, and keeps the
+file saved so far.
+
+Recordings are saved on this computer:
+
+- macOS: `~/Library/Application Support/tvtunerlink`
+- Linux: `~/.local/state/tvtunerlink`
+- Windows: `%LOCALAPPDATA%\tvtunerlink`
 
 ## Keys
-| Key | Action |
+
+| Key | What it does |
 |---|---|
-| ↑ / ↓, PgUp / PgDn | channel up / down (through the list as shown) |
-| Enter, double-click | play the selected channel |
-| digits, `.`, Enter | tune a channel number, e.g. `7` `.` `1` ⏎ |
-| Backspace | back to the previous channel |
-| Space | pause / resume |
-| ← / → | jump about 10 seconds back / forward (live TV and recordings) |
-| Home | start of the recording |
-| M, + / − | mute, volume |
-| A | next audio track |
-| F, double-click the picture | full screen (Esc leaves) |
-| S | stop |
-| G | guide (Esc closes) |
-| Ctrl/⌘ + F | search |
+| ↑ / ↓, Page Up / Page Down | Channel up and down |
+| Enter, or double-click | Play the selected channel |
+| Digits, then Enter | Tune a number, such as `7` `.` `1` |
+| Backspace | Previous channel |
+| Space | Pause and resume |
+| ← / → | Jump about 10 seconds |
+| Home | Start of a recording |
+| M, + / − | Mute and volume |
+| A | Next audio track |
+| F, or double-click the picture | Full screen. Esc leaves it |
+| S | Stop |
+| G | Guide. Esc closes it |
+| Ctrl or ⌘ + F | Search channels |
 
-## Install
-Downloads are on the [releases page](https://github.com/mruiz42/tvtunerlink/releases).
+## Download
 
-- **macOS** (Apple Silicon): unzip, move `tvtunerlink.app` to Applications. The app is
-  ad-hoc signed, so the first launch needs right-click → Open. macOS asks for **Local
-  Network** access the first time; allow it, or the app can't reach the tuner (System
-  Settings → Privacy & Security → Local Network).
-- **Linux** (x86-64): unpack the `.tar.gz` and run `tvtunerlink` (its FFmpeg libraries are
-  in `lib/` beside it). Arch Linux: `tvtunerlink-bin` or `tvtunerlink-git` from the AUR.
-  Hardware decoding uses VA-API (`intel-media-driver`, `libva-mesa-driver` or
-  `libva-nvidia-driver`).
-- **Windows** (x86-64): unzip and run `tvtunerlink.exe`. Windows builds are made by CI
-  but **not yet tested on real hardware**; reports are welcome.
+Builds are on the [releases page](https://github.com/mruiz42/tvtunerlink/releases).
 
-## Logs
-Each launch writes a log (the last one is kept as `tvtunerlink.prev.log`):
-`~/Library/Logs/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),
-`%LOCALAPPDATA%\tvtunerlink\logs` (Windows). **Logs contain your tuner's address**;
-check before attaching one to an issue. If playback stutters, start the app with
-`TVTUNERLINK_STATS=1` set. The log then gets a line every 10 s with the UI frame time
-and the pictures shown, late and skipped, which shows where the time goes.
+**Mac** (Apple Silicon). Unzip, and move `tvtunerlink.app` to Applications. The
+first time, right-click the app and choose Open. macOS will also ask for Local
+Network access. Allow it, or the app can't reach the tuner. That's under System
+Settings → Privacy & Security → Local Network.
 
-Recordings and the guide cache live beside that, in the app data folder:
-`~/Library/Application Support/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),
-`%LOCALAPPDATA%\tvtunerlink` (Windows). Each recording is a `.ts` file plus a `.json`
-sidecar and a `.idx` keyframe index (rebuilt if it is missing or out of date). `TVTUNERLINK_STATE` overrides the folder.
+**Linux** (64-bit). Unpack the archive and run `tvtunerlink`. On Arch Linux,
+`tvtunerlink-bin` and `tvtunerlink-git` are in the AUR.
 
-## Building
-Rust 1.95+, and FFmpeg 9.x development files (headers and shared libraries; LGPL builds
-are enough).
+**Windows** (64-bit). Unzip and run `tvtunerlink.exe`. These builds are produced
+automatically and have not been tried on a Windows PC yet. Reports are welcome.
 
-```sh
-cargo build --release -p tvtunerlink
-# or against the same minimal LGPL FFmpeg the releases bundle:
-ci/ffmpeg/build.sh ffmpeg-dist && FFMPEG_DIR=$PWD/ffmpeg-dist cargo build --release
-```
+## If something looks wrong
 
-Debug switches: `TVTUNERLINK_HWACCEL=vaapi|cuda|videotoolbox|d3d11va|dxva2|none`,
-`TVTUNERLINK_DEINTERLACE=off`, `RUST_LOG=debug`.
+The app keeps a log from the last couple of launches, next to your recordings.
+The log includes your tuner's address, so glance at it before you post it with a
+bug report. The exact folders, and how to build the app yourself, are in
+[DEVELOPMENT.md](DEVELOPMENT.md).
 
-### Tests
-Everything runs against an in-repo fake tuner (`crates/fake-tuner`), never a real one.
+Captions, finding tuners on the network by itself, recording after you quit, the
+longer paid guide, and playing copy-protected channels are not in this version.
 
-```sh
-ci/make-test-clips.sh testdata/clips      # needs an ffmpeg CLI with libx264
-TVTUNERLINK_REQUIRE_CLIPS=1 cargo test --workspace
-ci/e2e.sh                                 # the GUI against the fake tuner (needs a display)
-```
+## Building it yourself
 
-## Layout
-- `crates/core`: the tuner's HTTP API and the live stream client (no GUI, no FFmpeg)
-- `crates/video`: MPEG-TS demux, decoding, deinterlacing, A/V sync, the player
-- `crates/app`: the GUI (eframe/egui with a wgpu NV12 renderer, rodio for sound)
-- `crates/fake-tuner`: the test fixture
+See [DEVELOPMENT.md](DEVELOPMENT.md) for how to build, run the tests, and where the
+code lives.
 
 ## License
-GNU Affero General Public License v3.0 or later (`LICENSE`). Third-party notices,
-including the bundled FFmpeg (LGPL-2.1-or-later) and fonts, are in `NOTICE.md`.
+
+[GNU Affero General Public License v3.0](LICENSE) or later. Third-party notices,
+including FFmpeg and the fonts, are in [NOTICE.md](NOTICE.md).
