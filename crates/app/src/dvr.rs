@@ -177,6 +177,41 @@ impl Dvr {
         self.save();
     }
 
+    /// The capture running on a channel, if any.
+    pub fn recording_on(&self, guide_number: &str) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|s| s.state == RecState::Recording && s.guide_number == guide_number)
+            .map(|s| s.id)
+    }
+
+    /// Stop a capture now. The file saved so far is kept, as if it had reached its
+    /// end, and a weekly recording still comes back next week. Returns its title.
+    pub fn stop(&mut self, id: u64) -> Option<String> {
+        let title = self
+            .slots
+            .iter()
+            .find(|s| s.id == id && s.state == RecState::Recording)?
+            .title
+            .clone();
+        self.finish(id);
+        self.save();
+        Some(title)
+    }
+
+    /// Remove a recording that hasn't started. A weekly one stops repeating.
+    /// Returns its title.
+    pub fn cancel(&mut self, id: u64) -> Option<String> {
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.id == id && s.state == RecState::Scheduled)?;
+        let slot = self.slots.remove(i);
+        self.warned.retain(|w| *w != id);
+        self.save();
+        Some(slot.title)
+    }
+
     /// Fetch the guide once per launch, and only hit the network when the cache is old.
     pub fn ensure_guide(&mut self, ctx: &egui::Context, device_auth: Option<&str>) {
         if self.guide_started {
@@ -610,6 +645,53 @@ mod tests {
         assert!((program_progress(100, 200, 150) - 0.5).abs() < f32::EPSILON);
         assert_eq!(program_progress(100, 200, 250), 1.0);
         assert_eq!(program_progress(100, 100, 100), 0.0);
+    }
+
+    fn temp_dvr(name: &str) -> (Dvr, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("tvtunerlink-dvr-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        (Dvr::open(dir.clone()), dir)
+    }
+
+    #[test]
+    fn a_scheduled_recording_can_be_cancelled() {
+        let (mut dvr, dir) = temp_dvr("cancel");
+        let now = unix_now();
+        dvr.schedule("7.1", "News", now + 3600, now + 7200, true)
+            .unwrap();
+        let id = dvr.slots()[0].id;
+        assert_eq!(dvr.stop(id), None, "not running, nothing to stop");
+        assert_eq!(dvr.cancel(id).as_deref(), Some("News"));
+        assert!(dvr.slots().is_empty());
+        // Gone from disk too, and the window is free again.
+        assert!(Dvr::open(dir.clone()).slots().is_empty());
+        dvr.schedule("7.1", "News", now + 3600, now + 7200, false)
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_a_recording_keeps_it_and_the_next_week() {
+        let (mut dvr, dir) = temp_dvr("stop");
+        let now = unix_now();
+        dvr.schedule("7.1", "News", now, now + 3600, true).unwrap();
+        let id = dvr.slots()[0].id;
+        // As the scheduler would when the capture starts.
+        dvr.slots[0].state = RecState::Recording;
+        assert_eq!(dvr.recording_on("7.1"), Some(id));
+        assert_eq!(dvr.cancel(id), None, "running: stop it instead");
+        assert_eq!(dvr.stop(id).as_deref(), Some("News"));
+        assert_eq!(dvr.recording_on("7.1"), None);
+        let done = dvr.slots().iter().find(|s| s.id == id).unwrap();
+        assert_eq!(done.state, RecState::Done);
+        assert!(
+            dvr.slots()
+                .iter()
+                .any(|s| s.id != id && s.state == RecState::Scheduled),
+            "next week is still set"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -64,6 +64,8 @@ const GUIDE_NAME_W: f32 = 168.0;
 const TIMELINE_H: f32 = 24.0;
 /// The live pill keeps one width, live or behind.
 const LIVE_PILL_W: f32 = 112.0;
+/// Toasts sit this far up from the window's bottom edge: clear of the controls.
+const TOAST_LIFT: f32 = 92.0;
 
 /// What the drawer above the controls shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -614,8 +616,8 @@ impl App {
             group_gap(ui);
             let (rec_label, rec_tip) = if recording_here {
                 (
-                    "Recording",
-                    "Recording this channel. Find it under Recordings.",
+                    "Stop recording",
+                    "Stop recording this channel. What's saved so far is kept under Recordings.",
                 )
             } else {
                 (
@@ -633,6 +635,11 @@ impl App {
                 Some(icons::REC),
             );
             if r.clicked()
+                && let Some(n) = live_number.as_deref()
+                && let Some(id) = self.dvr.recording_on(n)
+            {
+                self.stop_recording(id);
+            } else if r.clicked()
                 && let Some(n) = live_number.as_deref()
                 && let Some(c) = self.list.get(n).cloned()
             {
@@ -790,6 +797,14 @@ impl App {
                 });
             });
         });
+    }
+
+    fn stop_recording(&mut self, id: u64) {
+        if let Some(title) = self.dvr.stop(id) {
+            self.toast(format!(
+                "Stopped recording {title}. It's saved under Recordings."
+            ));
+        }
     }
 
     /// Open a drawer, switch to it, or close it when it's already the one showing.
@@ -1236,6 +1251,7 @@ impl App {
                     .slots()
                     .iter()
                     .map(|s| SlotRow {
+                        id: s.id,
                         number: s.guide_number.clone(),
                         title: s.title.clone(),
                         state: s.state,
@@ -1244,12 +1260,23 @@ impl App {
                         error: s.error.clone(),
                     })
                     .collect();
-                if let Some((path, title)) = recordings_table(ui, &slots)
-                    && let Err(e) =
-                        self.playback
-                            .play_file(std::path::Path::new(&path), &title, Instant::now())
-                {
-                    self.toast(format!("Can't play {title}: {e}"));
+                match recordings_table(ui, &slots) {
+                    Some(RecAction::Play { path, title }) => {
+                        if let Err(e) = self.playback.play_file(
+                            std::path::Path::new(&path),
+                            &title,
+                            Instant::now(),
+                        ) {
+                            self.toast(format!("Can't play {title}: {e}"));
+                        }
+                    }
+                    Some(RecAction::Stop(id)) => self.stop_recording(id),
+                    Some(RecAction::Cancel(id)) => {
+                        if let Some(title) = self.dvr.cancel(id) {
+                            self.toast(format!("Cancelled {title}"));
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -1418,9 +1445,12 @@ impl App {
         }
         if let Some(t) = &self.toast {
             egui::Area::new(egui::Id::unique("toast"))
-                .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
+                // Above the two rows of controls, so it never covers a button.
+                .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -TOAST_LIFT))
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&t.text));
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(egui::Label::new(&t.text).wrap_mode(egui::TextWrapMode::Extend))
+                    });
                 });
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1532,6 +1562,7 @@ fn tags(c: &Channel) -> Vec<String> {
 }
 
 struct SlotRow {
+    id: u64,
     number: String,
     title: String,
     state: device::RecState,
@@ -1981,8 +2012,16 @@ fn rec_state(state: device::RecState) -> (&'static str, Color32) {
     }
 }
 
-/// Scheduled and finished recordings, newest first. Returns a file to play.
-fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<(String, String)> {
+/// What a button in the recordings table asks for.
+enum RecAction {
+    Play { path: String, title: String },
+    Stop(u64),
+    Cancel(u64),
+}
+
+/// Scheduled and finished recordings, newest first. Each row's button fits its
+/// state: Stop while recording, Cancel before it starts, Play once there's a file.
+fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<RecAction> {
     if slots.is_empty() {
         ui.add_space(8.0);
         ui.label(
@@ -1996,7 +2035,7 @@ fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<(String, Str
     }
     let mut order: Vec<&SlotRow> = slots.iter().collect();
     order.sort_by_key(|s| std::cmp::Reverse(s.start));
-    let mut play = None;
+    let mut action = None;
     egui::ScrollArea::vertical()
         .id_salt("recordings")
         .auto_shrink([false, false])
@@ -2020,21 +2059,42 @@ fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<(String, Str
                                 slot.state,
                                 device::RecState::Done | device::RecState::Missed
                             );
-                        if playable {
-                            if ui.button("▶ Play").clicked() {
-                                play = Some((
-                                    slot.path.clone().unwrap_or_default(),
-                                    slot.title.clone(),
-                                ));
+                        match slot.state {
+                            device::RecState::Recording => {
+                                if ui
+                                    .button("■ Stop")
+                                    .on_hover_text("Stop now and keep what's saved so far")
+                                    .clicked()
+                                {
+                                    action = Some(RecAction::Stop(slot.id));
+                                }
                             }
-                        } else {
-                            ui.label("");
+                            device::RecState::Scheduled => {
+                                if ui
+                                    .button("Cancel")
+                                    .on_hover_text("Remove it from the schedule")
+                                    .clicked()
+                                {
+                                    action = Some(RecAction::Cancel(slot.id));
+                                }
+                            }
+                            _ if playable => {
+                                if ui.button("▶ Play").clicked() {
+                                    action = Some(RecAction::Play {
+                                        path: slot.path.clone().unwrap_or_default(),
+                                        title: slot.title.clone(),
+                                    });
+                                }
+                            }
+                            _ => {
+                                ui.label("");
+                            }
                         }
                         ui.end_row();
                     }
                 });
         });
-    play
+    action
 }
 
 /// One programme, drawn like a guide block. Gray is outside the rewind buffer.

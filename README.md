@@ -24,11 +24,13 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
   channel against time from the current half hour, as many hours as fit. Double-click
   a program to watch that channel; right-click it to record once or every week.
   **Recordings** is the drawer's other tab: what's scheduled, running and finished,
-  with Play for finished files. Esc or the button again closes it.
+  with a button for each state: **Stop** while it records (the file so far is kept),
+  **Cancel** before it starts, **Play** once it's done. Esc or the button again closes
+  it.
 - **Channel list** rows show the number, name, what's on now, HD and a star. The
   codec is in the row's hover text.
-- **While recording**: the channel row (and the record icon, when that channel is on
-  screen) shows a red dot. Closing the window asks before it stops the capture and
+- **While recording**: the channel row shows a red dot, and on that channel the
+  Record button reads **Stop recording**: one click stops it and keeps the file. Closing the window asks before it stops the capture and
   keeps the file saved so far.
 - **Channel scan** lives in Settings. The first time a tuner has no channels, the app
   asks once whether to scan. A scan that is already running shows its percent in the

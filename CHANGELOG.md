@@ -25,7 +25,12 @@ channel list. Recordings that are already running ask before the window closes.
   the channels scroll. Click a block or a channel name to select; double-click plays.
   Right-click a block to record it once or every week. **Recordings** is the
   drawer's other tab: a table of what's scheduled, recording, done, missed or failed,
-  newest first, with Play for finished files. Esc closes the drawer.
+  newest first. Each row has the button for its state: **■ Stop** while recording
+  (keeps the file so far; a weekly one still comes back next week), **Cancel**
+  before it starts, **▶ Play** when done. Esc closes the drawer.
+- **Stop a recording**: on the channel being recorded, Record reads **Stop
+  recording**. Before, a capture only ended at its end time or when the app quit.
+- **Toasts** sit above the controls on one line instead of covering the buttons.
 - **Channel list**: the title is truncated before the HD badge and the star, so they
   no longer draw over it. The codec moved to the row's hover text.
 - **Recording**: a red dot sits on the channel being recorded, in the list and on the
