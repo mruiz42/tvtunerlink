@@ -4,10 +4,10 @@
 
 # tvtunerlink
 
-Watch live TV from your HDHomeRun, on your computer.
+Live TV from your HDHomeRun, right on your computer.
 
-Type the tuner's address, pick a channel, and watch. Pause and go back,
-open the guide, or record the show that's on.
+Pick a channel and you're watching. Pause, jump back, open the guide,
+or record the show that's on.
 
 [![Latest release](https://img.shields.io/github/v/release/mruiz42/tvtunerlink?label=release&color=2ea44f)](https://github.com/mruiz42/tvtunerlink/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
