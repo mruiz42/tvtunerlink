@@ -27,6 +27,12 @@ or record the show that's on.
   <em>Your channels come from your tuner. The photos are public domain.</em>
 </p>
 
+<p align="center">
+  <img src="assets/readme/guide.png" width="920" alt="The guide open under the picture: each channel has a row of shows across the next few hours, with a red line at the current time.">
+</p>
+
+The photos are public domain ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)): a [surfer inside a wave](https://commons.wikimedia.org/wiki/File:Surfer_under_a_wave_(Unsplash).jpg) by Jeremy Bishop, and a [night match](https://commons.wikimedia.org/wiki/File:Soccer_at_night_(Unsplash).jpg) by Abigail Keenan.
+
 ## Get started
 
 1. [Download](https://github.com/mruiz42/tvtunerlink/releases) the app for your computer.
@@ -65,12 +71,6 @@ subnet or over a VPN.
 
 Press **Guide**, or the G key. Every channel lines up against the clock, starting
 from the current half hour.
-
-<p align="center">
-  <img src="assets/readme/guide.png" width="920" alt="The guide open under the picture: each channel has a row of shows across the next few hours, with a red line at the current time.">
-</p>
-
-The photos are public domain ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)): a [surfer inside a wave](https://commons.wikimedia.org/wiki/File:Surfer_under_a_wave_(Unsplash).jpg) by Jeremy Bishop, and a [night match](https://commons.wikimedia.org/wiki/File:Soccer_at_night_(Unsplash).jpg) by Abigail Keenan.
 
 Double-click a show to watch that channel. Right-click it to record it once, or
 every week. The listings cover about the next three days and refresh on their own.
