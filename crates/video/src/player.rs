@@ -1067,8 +1067,13 @@ fn video_paced(
                         let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
                     }
                 }
+                FrameSend::Dropped => {
+                    // The window is not drawing (minimized, hidden). Keep decoding so
+                    // the demuxer, the sound, and the rewind reader keep moving.
+                    discarded.fetch_add(1, Ordering::Relaxed);
+                }
                 FrameSend::Stale => {
-                    // A seek arrived while this picture waited for the GUI.
+                    // A seek arrived before this picture reached the window.
                     discarded.fetch_add(1, Ordering::Relaxed);
                     v.discard();
                     seen = seek.epoch.load(Ordering::SeqCst);
@@ -1082,14 +1087,21 @@ fn video_paced(
 
 enum FrameSend {
     Queued,
+    /// The window was not taking pictures, so this one was dropped.
+    Dropped,
     /// The seek epoch moved; the picture was not shown.
     Stale,
     /// The GUI dropped the frame channel, or playback was cancelled.
     Closed,
 }
 
-/// Block until the GUI takes the frame. A hidden window stops this thread, and the
-/// demuxer behind it; the ingest thread keeps reading the tuner.
+/// Hand the picture to the window, or drop it when the window is not taking any.
+///
+/// A hidden or minimized window stops draining the frame queue. Waiting here would
+/// stop this thread, the demuxer behind it, and the sound, and it would pin the
+/// rewind reader so a recording of this channel stops once the buffer is full.
+/// Cancel and a seek still win over a drop: cancel ends the thread, and a moved
+/// seek epoch discards the decoder's old pictures.
 fn send_frame_paced(
     frames: &SyncSender<Frame>,
     frame: Frame,
@@ -1097,22 +1109,16 @@ fn send_frame_paced(
     epoch: &AtomicU64,
     seen: u64,
 ) -> FrameSend {
-    let mut frame = Some(frame);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return FrameSend::Closed;
-        }
-        if epoch.load(Ordering::SeqCst) != seen {
-            return FrameSend::Stale;
-        }
-        match frames.try_send(frame.take().expect("frame waiting")) {
-            Ok(()) => return FrameSend::Queued,
-            Err(TrySendError::Disconnected(_)) => return FrameSend::Closed,
-            Err(TrySendError::Full(back)) => {
-                frame = Some(back);
-                std::thread::sleep(Duration::from_millis(30));
-            }
-        }
+    if cancel.load(Ordering::Relaxed) {
+        return FrameSend::Closed;
+    }
+    if epoch.load(Ordering::SeqCst) != seen {
+        return FrameSend::Stale;
+    }
+    match frames.try_send(frame) {
+        Ok(()) => FrameSend::Queued,
+        Err(TrySendError::Disconnected(_)) => FrameSend::Closed,
+        Err(TrySendError::Full(_)) => FrameSend::Dropped,
     }
 }
 
@@ -1144,5 +1150,50 @@ mod tests {
         assert_eq!(default_track(&tracks, Some("spa"), Some(0)), Some(0));
         assert_eq!(default_track(&tracks[..1], None, None), Some(0));
         assert_eq!(default_track(&[], None, None), None);
+    }
+
+    fn tiny_frame() -> Frame {
+        Frame {
+            width: 2,
+            height: 2,
+            y: vec![16; 4],
+            uv: vec![128; 2],
+            color: crate::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: Some(0),
+            sar: (1, 1),
+            hw: false,
+            deinterlaced: false,
+        }
+    }
+
+    /// A minimized window fills the picture queue and stops drawing. The send must
+    /// return at once as a drop so the demuxer keeps reading. A seek still wins.
+    #[test]
+    fn paced_send_drops_a_full_queue_and_a_seek_still_wins() {
+        let (tx, rx) = sync_channel(FRAME_QUEUE);
+        for _ in 0..FRAME_QUEUE {
+            tx.send(tiny_frame()).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let epoch = AtomicU64::new(0);
+        let started = Instant::now();
+        let dropped = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a full window queue must not wait"
+        );
+        assert!(matches!(dropped, FrameSend::Dropped));
+        // The queued pictures are still there; the dropped one was not added.
+        assert_eq!(rx.try_iter().count(), FRAME_QUEUE);
+
+        epoch.store(1, Ordering::SeqCst);
+        let stale = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
+        assert!(matches!(stale, FrameSend::Stale));
+
+        cancel.store(true, Ordering::Relaxed);
+        epoch.store(0, Ordering::SeqCst);
+        let closed = send_frame_paced(&tx, tiny_frame(), &cancel, &epoch, 0);
+        assert!(matches!(closed, FrameSend::Closed));
     }
 }
