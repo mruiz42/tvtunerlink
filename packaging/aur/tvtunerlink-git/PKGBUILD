@@ -24,7 +24,7 @@ optdepends=(
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")
-options=('!debug')  # release profile already strips symbols
+options=('!debug' '!lto')  # release profile strips symbols; makepkg's LTO flags turn ring's C code into GCC bitcode the linker can't resolve
 source=("$_pkgname::git+$url.git"
         "$_pkgname.desktop")
 sha256sums=('SKIP'
