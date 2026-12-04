@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::tsindex::{Access, KeyIndexer};
+
 /// How far one Left/Right step moves when the stream has no keyframe index yet.
 pub const SEGMENT: Duration = Duration::from_secs(10);
 /// Default rewind cap.
@@ -130,23 +132,6 @@ struct Seg {
     len: u64,
 }
 
-/// Which elementary stream the video PID turned out to be. MPEG-2 slice start
-/// codes overlap H.264 NAL types, so a stream is one or the other.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EsKind {
-    Unknown,
-    Mpeg2,
-    H264,
-}
-
-/// A random-access packet. Seeks land on one of these, not on a file boundary.
-#[derive(Clone, Copy)]
-struct Access {
-    pts_us: i64,
-    /// Session offset of the TS packet.
-    session: u64,
-}
-
 /// One write, so the reader can tell which bytes are still inside the live slack.
 struct Stamp {
     end: u64,
@@ -185,22 +170,8 @@ struct Inner {
     closed: bool,
     keys: VecDeque<Access>,
     stamps: VecDeque<Stamp>,
-    /// Video PID, learned from a PES stream id `0xE0`–`0xEF`.
-    video_pid: Option<u16>,
-    es_kind: EsKind,
-    /// Last video PTS. A keyframe borrows this, not an audio PTS.
-    last_video_pts_us: Option<i64>,
-    /// Session offset of the current video PES (its payload-unit-start packet).
-    pes_session: u64,
-    /// Sequence header or H.264 SPS, if one was seen recently.
-    header_session: Option<u64>,
-    /// Tail of the video elementary stream so a start code can span packets.
-    video_tail: Vec<u8>,
-    /// Session offset of the packet that produced `video_tail`.
-    video_tail_session: u64,
-    /// Bytes of a TS packet split across writes. `scan_at` is the session offset of `scan[0]`.
-    scan: Vec<u8>,
-    scan_at: u64,
+    /// Finds the video keyframes in what is written.
+    indexer: KeyIndexer,
     free_at: Option<Instant>,
     free_bytes: Option<u64>,
 }
@@ -265,15 +236,7 @@ impl SharedRing {
             closed: false,
             keys: VecDeque::new(),
             stamps: VecDeque::new(),
-            video_pid: None,
-            es_kind: EsKind::Unknown,
-            last_video_pts_us: None,
-            pes_session: 0,
-            header_session: None,
-            video_tail: Vec::new(),
-            video_tail_session: 0,
-            scan: Vec::new(),
-            scan_at: 0,
+            indexer: KeyIndexer::new(),
             free_at: None,
             free_bytes: None,
         };
@@ -321,7 +284,9 @@ impl SharedRing {
         let at = g.len;
         g.write_all(data)?;
         g.stamp(now);
-        g.index_bytes(data, at);
+        for k in g.indexer.feed(data, at) {
+            g.push_key(k);
+        }
         g.full = false;
         g.disk_low = false;
         self.owner.cv.notify_all();
@@ -390,7 +355,7 @@ impl SharedRing {
                 .keys
                 .iter()
                 .rev()
-                .map(|k| k.session)
+                .map(|k| k.offset)
                 .filter(|s| *s >= floor && *s <= edge)
                 .collect();
             sessions
@@ -572,7 +537,7 @@ impl Inner {
             log::warn!("couldn't delete {}: {e}", path.display());
         }
         let floor = self.segs.front().map(|s| s.start).unwrap_or(0);
-        self.keys.retain(|k| k.session >= floor);
+        self.keys.retain(|k| k.offset >= floor);
         while self.stamps.front().is_some_and(|s| s.end < floor) {
             self.stamps.pop_front();
         }
@@ -639,197 +604,13 @@ impl Inner {
             .unwrap_or(0)
     }
 
-    fn index_bytes(&mut self, data: &[u8], session_base: u64) {
-        if self.scan.is_empty() {
-            self.scan_at = session_base;
-        }
-        self.scan.extend_from_slice(data);
-        self.drain_packets();
-    }
-
-    fn drain_packets(&mut self) {
-        loop {
-            if self.scan.is_empty() {
-                return;
-            }
-            if self.scan[0] != 0x47 {
-                match self.scan.iter().position(|b| *b == 0x47) {
-                    Some(i) if i > 0 => {
-                        self.scan.drain(..i);
-                        self.scan_at += i as u64;
-                        continue;
-                    }
-                    Some(_) => {}
-                    None => {
-                        let n = self.scan.len();
-                        self.scan.clear();
-                        self.scan_at += n as u64;
-                        return;
-                    }
-                }
-            }
-            if self.scan.len() < 188 {
-                return;
-            }
-            // A second sync byte confirms the alignment. Without it, wait for more
-            // unless this is all we have of a single packet.
-            if self.scan.len() >= 376 && self.scan[188] != 0x47 {
-                self.scan.drain(..1);
-                self.scan_at += 1;
-                continue;
-            }
-            let at = self.scan_at;
-            let pkt: Vec<u8> = self.scan.drain(..188).collect();
-            self.scan_at += 188;
-            self.note_packet(&pkt, at);
-        }
-    }
-
-    fn note_packet(&mut self, pkt: &[u8], session: u64) {
-        if pkt.len() < 4 || pkt[0] != 0x47 {
+    /// Keep a keyframe the indexer found, unless its file was already evicted.
+    fn push_key(&mut self, key: Access) {
+        if self.keys.back().is_some_and(|k| k.offset == key.offset) {
             return;
         }
-        let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
-        let pusi = pkt[1] & 0x40 != 0;
-        let afc = (pkt[3] >> 4) & 0b11;
-        let mut off = 4usize;
-        let mut random = false;
-        if afc == 2 || afc == 3 {
-            if pkt.len() < 5 {
-                return;
-            }
-            let afl = pkt[4] as usize;
-            if pkt.len() < 5 + afl {
-                return;
-            }
-            if afl > 0 && pkt[5] & 0x40 != 0 {
-                random = true;
-            }
-            off = 5 + afl;
-        }
-        if afc == 1 || afc == 3 {
-            let payload = &pkt[off..];
-            if pusi {
-                if let Some((sid, pts, es)) = pes_es(payload)
-                    && (0xE0..=0xEF).contains(&sid)
-                {
-                    if self.video_pid.is_none() {
-                        self.video_pid = Some(pid);
-                    }
-                    if self.video_pid == Some(pid) {
-                        self.pes_session = session;
-                        if let Some(pts) = pts {
-                            self.last_video_pts_us = Some(pts_to_us(pts));
-                        }
-                        self.feed_video(es, session);
-                    }
-                }
-            } else if self.video_pid == Some(pid) {
-                self.feed_video(payload, session);
-            }
-        }
-        // The random-access bit is one signal. The elementary stream is the other,
-        // and `feed_video` already recorded it. Either way the PTS is the video one.
-        if random && self.video_pid == Some(pid) {
-            self.push_key(self.access_at(session));
-        }
-    }
-
-    /// Where a seek should open so the demuxer sees a whole PES, including a
-    /// sequence header that sits a few packets before the picture.
-    fn access_at(&self, picture: u64) -> u64 {
-        let mut at = if self.pes_session <= picture {
-            self.pes_session
-        } else {
-            picture
-        };
-        if let Some(h) = self.header_session
-            && h <= picture
-            && picture - h <= 8 * 1024
-        {
-            at = at.min(h);
-        }
-        at
-    }
-
-    /// Scan video elementary stream for an MPEG-2 I-picture or an H.264 IDR.
-    fn feed_video(&mut self, es: &[u8], packet_session: u64) {
-        if es.is_empty() && self.video_tail.is_empty() {
-            return;
-        }
-        let mut buf = std::mem::take(&mut self.video_tail);
-        let tail_len = buf.len();
-        let tail_session = self.video_tail_session;
-        buf.extend_from_slice(es);
-        let mut i = 0;
-        while i + 3 < buf.len() {
-            if buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1 {
-                i += 1;
-                continue;
-            }
-            let marker = buf[i + 3];
-            let session = if i < tail_len {
-                tail_session
-            } else {
-                packet_session
-            };
-            if marker == 0x00 && self.es_kind != EsKind::H264 {
-                // MPEG-2 picture header: need the coding type two bytes later.
-                if i + 5 >= buf.len() {
-                    break;
-                }
-                let coding = (buf[i + 5] >> 3) & 0x07;
-                if matches!(coding, 1..=3) {
-                    self.es_kind = EsKind::Mpeg2;
-                    if coding == 1 {
-                        self.push_key(self.access_at(session));
-                    }
-                }
-                i += 4;
-                continue;
-            }
-            if matches!(marker, 0xB3 | 0xB8) && self.es_kind != EsKind::H264 {
-                self.es_kind = EsKind::Mpeg2;
-                self.header_session = Some(session);
-                i += 4;
-                continue;
-            }
-            // H.264: forbidden bit clear. SPS (7) is a header; IDR (5) is the picture.
-            // Skipped once the stream is MPEG-2, whose slice start codes share those bits.
-            if self.es_kind != EsKind::Mpeg2 && marker & 0x80 == 0 {
-                let nal = marker & 0x1f;
-                if nal == 7 {
-                    self.es_kind = EsKind::H264;
-                    self.header_session = Some(session);
-                } else if nal == 5 {
-                    self.es_kind = EsKind::H264;
-                    self.push_key(self.access_at(session));
-                }
-            }
-            i += 3;
-        }
-        let keep_from = if i < buf.len() {
-            i
-        } else {
-            buf.len().saturating_sub(8)
-        };
-        self.video_tail_session = if keep_from < tail_len {
-            tail_session
-        } else {
-            packet_session
-        };
-        self.video_tail = buf[keep_from..].to_vec();
-    }
-
-    fn push_key(&mut self, session: u64) {
-        let Some(pts_us) = self.last_video_pts_us else {
-            return;
-        };
-        if self.keys.back().is_some_and(|k| k.session == session) {
-            return;
-        }
-        if self.segs.iter().rev().any(|s| s.start <= session) {
-            self.keys.push_back(Access { pts_us, session });
+        if self.segs.iter().rev().any(|s| s.start <= key.offset) {
+            self.keys.push_back(key);
         }
     }
 
@@ -877,7 +658,7 @@ impl Inner {
         self.keys
             .iter()
             .rev()
-            .find(|k| k.session <= session)
+            .find(|k| k.offset <= session)
             .map(|k| k.pts_us)
     }
 
@@ -918,17 +699,17 @@ impl Inner {
     /// Newest keyframe at or before `edge`, when that picture is still recent.
     /// Otherwise the edge itself: there is no I-frame a flushed decoder can open on.
     fn live_open(&self, edge: u64) -> u64 {
-        let Some(key) = self.keys.iter().rev().find(|k| k.session <= edge) else {
+        let Some(key) = self.keys.iter().rev().find(|k| k.offset <= edge) else {
             return edge;
         };
-        match (self.arrived_at(key.session), self.arrived_at(edge)) {
+        match (self.arrived_at(key.offset), self.arrived_at(edge)) {
             (Some(key_at), Some(edge_at))
                 if edge_at.saturating_duration_since(key_at) <= LIVE_KEY_WINDOW =>
             {
-                key.session
+                key.offset
             }
             (Some(_), Some(_)) => edge,
-            _ => key.session,
+            _ => key.offset,
         }
     }
 
@@ -943,14 +724,14 @@ impl Inner {
             self.keys
                 .iter()
                 .rev()
-                .find(|k| k.session <= byte && k.session >= floor)
-                .map(|k| k.session)
+                .find(|k| k.offset <= byte && k.offset >= floor)
+                .map(|k| k.offset)
                 .unwrap_or(byte)
         } else {
             self.keys
                 .iter()
-                .find(|k| k.session >= byte && k.session >= floor)
-                .map(|k| k.session)
+                .find(|k| k.offset >= byte && k.offset >= floor)
+                .map(|k| k.offset)
                 .unwrap_or(byte)
         }
     }
@@ -976,46 +757,6 @@ impl Inner {
 
 fn seg_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:06}.ts"))
-}
-
-fn pts_to_us(pts90: i64) -> i64 {
-    pts90.saturating_mul(1_000_000) / 90_000
-}
-
-/// PES stream id, PTS in 90 kHz ticks, and the elementary stream that follows the header.
-fn pes_es(payload: &[u8]) -> Option<(u8, Option<i64>, &[u8])> {
-    if payload.len() < 6 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
-        return None;
-    }
-    let sid = payload[3];
-    // Video, audio, and private_stream_1 carry the optional PES header.
-    let has_ext = (0xC0..=0xEF).contains(&sid) || sid == 0xBD;
-    if !has_ext || payload.len() < 9 {
-        return Some((sid, None, &[]));
-    }
-    let es_off = 9 + payload[8] as usize;
-    if payload.len() < es_off {
-        return Some((sid, None, &[]));
-    }
-    Some((sid, pes_pts(payload), &payload[es_off..]))
-}
-
-/// PTS from a PES header, in 90 kHz ticks. `None` when this payload isn't a PES with a PTS.
-fn pes_pts(payload: &[u8]) -> Option<i64> {
-    if payload.len() < 14 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
-        return None;
-    }
-    if payload[7] & 0x80 == 0 {
-        return None;
-    }
-    let p = &payload[9..14];
-    Some(
-        ((i64::from(p[0]) & 0x0e) << 29)
-            | (i64::from(p[1]) << 22)
-            | ((i64::from(p[2]) & 0xfe) << 14)
-            | (i64::from(p[3]) << 7)
-            | ((i64::from(p[4]) & 0xfe) >> 1),
-    )
 }
 
 enum Pull {

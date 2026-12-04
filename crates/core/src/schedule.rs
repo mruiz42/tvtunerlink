@@ -11,9 +11,10 @@ pub const EARLY_SECS: i64 = 30;
 pub const LATE_SECS: i64 = 120;
 const WEEK: i64 = 7 * 24 * 3600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecState {
+    #[default]
     Scheduled,
     Recording,
     Done,
@@ -23,7 +24,7 @@ pub enum RecState {
 }
 
 /// One scheduled or finished recording.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recording {
     pub id: u64,
     pub guide_number: String,
@@ -36,6 +37,21 @@ pub struct Recording {
     pub state: RecState,
     pub path: Option<String>,
     pub error: Option<String>,
+    /// The station's name when it was scheduled (the title is the program's).
+    #[serde(default)]
+    pub channel_name: String,
+    /// Length of the saved file, from its keyframe index. `None` until indexed.
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    /// Size of the saved file, bytes.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Where playback last stopped, seconds into the file. Zero: start, or watched.
+    #[serde(default)]
+    pub resume_secs: u64,
+    /// Played to (nearly) the end at least once.
+    #[serde(default)]
+    pub watched: bool,
 }
 
 impl Recording {
@@ -109,8 +125,8 @@ pub fn next_week(done: &Recording, new_id: u64) -> Option<Recording> {
         end: done.end + WEEK,
         weekly: true,
         state: RecState::Scheduled,
-        path: None,
-        error: None,
+        channel_name: done.channel_name.clone(),
+        ..Recording::default()
     })
 }
 
@@ -127,8 +143,7 @@ mod tests {
             end,
             weekly: false,
             state,
-            path: None,
-            error: None,
+            ..Recording::default()
         }
     }
 
@@ -200,5 +215,16 @@ mod tests {
         assert!(next.path.is_none());
         done.weekly = false;
         assert!(next_week(&done, 3).is_none());
+    }
+
+    #[test]
+    fn a_schedule_from_before_the_new_fields_still_loads() {
+        let old = r#"[{"id":3,"guide_number":"7.1","title":"News","start":10,"end":20,
+            "weekly":false,"state":"done","path":"/r/3.ts","error":null}]"#;
+        let slots: Vec<Recording> = serde_json::from_str(old).unwrap();
+        assert_eq!(slots[0].title, "News");
+        assert_eq!(slots[0].duration_secs, None);
+        assert_eq!(slots[0].resume_secs, 0);
+        assert!(!slots[0].watched);
     }
 }

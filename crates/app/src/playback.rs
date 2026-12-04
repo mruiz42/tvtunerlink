@@ -12,7 +12,7 @@
 //!   picture shows at once, and clocked playback starts when the audio is ready.
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -22,8 +22,8 @@ use eframe::egui::{self, Color32, Rect, pos2, vec2};
 use eframe::egui_wgpu;
 
 use device::{
-    CancelToken, Channel, Device, RingOpts, SharedRing, StreamOpts, TuneError, TunerStatus,
-    TunerStream,
+    CancelToken, Channel, Device, FileIndex, RingOpts, SharedRing, StreamOpts, TuneError,
+    TunerStatus, TunerStream,
 };
 use video::player::ReadSeek;
 use video::{
@@ -43,6 +43,26 @@ pub const DEBOUNCE: Duration = Duration::from_millis(400);
 const BANNER: Duration = Duration::from_secs(4);
 const VIDEO_ID: u64 = 0;
 
+/// How far ←/→ and the ±10 buttons move in a recording.
+const FILE_STEP: Duration = Duration::from_secs(10);
+
+/// A recording playing from disk: where it is, and how to seek in it.
+struct FileSeek {
+    rec_id: u64,
+    path: PathBuf,
+    /// Keyframes by time. `None` while the recording is still being indexed.
+    index: Option<Arc<FileIndex>>,
+    /// Where the last seek landed. Shown until the new pictures carry a clock.
+    pending: Option<Duration>,
+    /// Last known position into the recording.
+    at: Duration,
+    /// The key playback started or last seeked from: the picture clock is measured
+    /// against it (see [`FileIndex::position`]).
+    anchor: usize,
+    /// The player read to the end of the file.
+    ended: bool,
+}
+
 /// One tuned channel, or a recording playing from disk.
 struct Session {
     channel: Channel,
@@ -58,6 +78,7 @@ struct Session {
     /// File playback: block the reader while paused, and end it on stop.
     file_hold: Option<Arc<AtomicBool>>,
     file_stop: Option<Arc<AtomicBool>>,
+    file: Option<FileSeek>,
     codec: Option<Codec>,
     hw: Option<&'static str>,
     tracks: Vec<Track>,
@@ -111,6 +132,11 @@ pub struct Transport {
     pub full: bool,
     pub disk_low: bool,
     pub is_file: bool,
+    /// A recording: how far into it, and how long it is (once indexed).
+    pub position: Duration,
+    pub length: Option<Duration>,
+    /// A recording that played to its end.
+    pub ended: bool,
 }
 
 pub struct PlaybackOpts {
@@ -251,18 +277,23 @@ impl Playback {
     pub fn transport(&self) -> Option<Transport> {
         let s = self.session.as_ref()?;
         if s.file_hold.is_some() {
+            let f = s.file.as_ref();
+            let length = f.and_then(|f| f.index.as_ref()).map(|ix| ix.duration());
             return Some(Transport {
                 paused: s
                     .file_hold
                     .as_ref()
                     .is_some_and(|h| h.load(Ordering::Relaxed)),
-                can_seek: false,
+                can_seek: length.is_some_and(|l| !l.is_zero()),
                 at_live: false,
                 behind: Duration::ZERO,
                 buffered: Duration::ZERO,
                 full: false,
                 disk_low: false,
                 is_file: true,
+                position: f.map(|f| f.pending.unwrap_or(f.at)).unwrap_or_default(),
+                length,
+                ended: f.is_some_and(|f| f.ended),
             });
         }
         let ring = s.ring.as_ref()?;
@@ -276,6 +307,9 @@ impl Playback {
             full: st.full,
             disk_low: st.disk_low,
             is_file: false,
+            position: Duration::ZERO,
+            length: None,
+            ended: false,
         })
     }
 
@@ -284,6 +318,9 @@ impl Playback {
         let Some(s) = self.session.as_ref() else {
             return false;
         };
+        if s.file.as_ref().is_some_and(|f| f.ended) {
+            return self.seek_to(Duration::ZERO);
+        }
         if let Some(hold) = s.file_hold.clone() {
             let on = !hold.load(Ordering::Relaxed);
             hold.store(on, Ordering::Relaxed);
@@ -301,6 +338,15 @@ impl Playback {
 
     /// Step the rewind buffer by one segment. False when it isn't a live buffer.
     pub fn seek_step(&mut self, delta: i32) -> bool {
+        if let Some(f) = self.session.as_ref().and_then(|s| s.file.as_ref()) {
+            let at = f.pending.unwrap_or(f.at);
+            let to = if delta < 0 {
+                at.saturating_sub(FILE_STEP * delta.unsigned_abs())
+            } else {
+                at + FILE_STEP * delta.unsigned_abs()
+            };
+            return self.seek_to(to);
+        }
         let Some(ring) = self.session.as_ref().and_then(|s| s.ring.clone()) else {
             return false;
         };
@@ -351,11 +397,95 @@ impl Playback {
         self.upload = None;
     }
 
-    /// Play a finished recording through the same demuxer. Pause works; seeking doesn't
-    /// (there's no segment index on the file).
-    pub fn play_file(&mut self, path: &Path, title: &str, now: Instant) -> io::Result<()> {
+    /// Jump to `at` into the recording, on the keyframe at or before it. Resumes a
+    /// paused recording (its reader is parked and wouldn't take the seek), and
+    /// restarts one that ended. False when it isn't an indexed recording.
+    pub fn seek_to(&mut self, at: Duration) -> bool {
+        let Some(s) = self.session.as_ref() else {
+            return false;
+        };
+        let Some(f) = s.file.as_ref() else {
+            return false;
+        };
+        let Some(ix) = f.index.clone() else {
+            return false;
+        };
+        let at = at.min(ix.duration());
+        if f.ended {
+            let (path, title, id) = (f.path.clone(), s.channel.guide_name.clone(), f.rec_id);
+            return self
+                .play_file(&path, &title, id, at, Some(ix), Instant::now())
+                .is_ok();
+        }
+        let Some(key) = ix.key_at(at) else {
+            return false;
+        };
+        if let Some(hold) = &s.file_hold {
+            hold.store(false, Ordering::Relaxed);
+            self.out.set_hold(false);
+        }
+        log::info!(
+            "recording seek to {:.1}s: key at byte {} ({:.1}s)",
+            at.as_secs_f32(),
+            key.offset,
+            ix.time_at(key.offset).as_secs_f32()
+        );
+        if let Some(f) = self.session.as_mut().and_then(|s| s.file.as_mut()) {
+            let landed = ix.time_at(key.offset);
+            f.pending = Some(landed);
+            f.at = landed;
+            f.anchor = ix.key_index_at(at).unwrap_or(0);
+        }
+        self.seek_player(key.offset);
+        true
+    }
+
+    /// The recording playing: its id, where it is, and whether it reached the end.
+    pub fn file_progress(&self) -> Option<(u64, Duration, bool)> {
+        let f = self.session.as_ref()?.file.as_ref()?;
+        Some((f.rec_id, f.pending.unwrap_or(f.at), f.ended))
+    }
+
+    /// Give the recording playing its index once it's built, so it can seek.
+    pub fn attach_index(&mut self, rec_id: u64, ix: Arc<FileIndex>) {
+        if let Some(f) = self.session.as_mut().and_then(|s| s.file.as_mut())
+            && f.rec_id == rec_id
+            && f.index.is_none()
+        {
+            f.index = Some(ix);
+        }
+    }
+
+    /// Recording `rec_id` without its index yet.
+    pub fn file_needs_index(&self) -> Option<u64> {
+        let f = self.session.as_ref()?.file.as_ref()?;
+        f.index.is_none().then_some(f.rec_id)
+    }
+
+    /// Play a finished recording through the same demuxer, from `at` when there is an
+    /// index to find it in. Pause and seeking work like the rewind buffer.
+    pub fn play_file(
+        &mut self,
+        path: &Path,
+        title: &str,
+        rec_id: u64,
+        at: Duration,
+        index: Option<Arc<FileIndex>>,
+        now: Instant,
+    ) -> io::Result<()> {
         self.stop(now);
-        let file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(path)?;
+        let mut start = Duration::ZERO;
+        let mut anchor = 0;
+        if let Some(ix) = &index
+            && !at.is_zero()
+            && let Some(i) = ix.key_index_at(at)
+        {
+            let key = ix.keys()[i];
+            file.seek(SeekFrom::Start(key.offset))?;
+            start = ix.time_at(key.offset);
+            anchor = i;
+        }
         let hold = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (hold2, stop2) = (Arc::clone(&hold), Arc::clone(&stop));
@@ -390,6 +520,15 @@ impl Playback {
             handed_off: false,
             file_hold: Some(hold),
             file_stop: Some(stop),
+            file: Some(FileSeek {
+                rec_id,
+                path: path.to_path_buf(),
+                index,
+                pending: Some(start),
+                at: start,
+                anchor,
+                ended: false,
+            }),
             codec: None,
             hw: None,
             tracks: Vec::new(),
@@ -449,6 +588,7 @@ impl Playback {
             handed_off: false,
             file_hold: None,
             file_stop: None,
+            file: None,
             codec: None,
             hw: None,
             tracks: Vec::new(),
@@ -597,6 +737,16 @@ impl Playback {
                     s.tracks = tracks;
                     s.track = track;
                 }
+                PlayerEvent::Stopped(StopReason::Ended) if s.file.is_some() => {
+                    // The end of a recording: keep the last picture, say Finished.
+                    if let Some(f) = s.file.as_mut() {
+                        f.ended = true;
+                        f.pending = None;
+                        if let Some(ix) = &f.index {
+                            f.at = ix.duration();
+                        }
+                    }
+                }
                 PlayerEvent::Stopped(r) => {
                     log::warn!("playback of {} stopped: {r:?}", s.channel.guide_number);
                     match r {
@@ -619,6 +769,18 @@ impl Playback {
             let f = Arc::new(f);
             self.upload = Some(f.clone());
             self.shown = Some(f);
+        }
+        // A recording's position is the picture clock against its first keyframe.
+        // After a seek the fresh presenter has no clock until the new pictures come,
+        // and the seek target stands in until then.
+        if let Some(clock) = self.presenter.clock()
+            && let Some(f) = self.session.as_mut().and_then(|s| s.file.as_mut())
+            && !f.ended
+            && let Some(ix) = &f.index
+            && let Some(at) = ix.position(&mut f.anchor, clock)
+        {
+            f.at = at;
+            f.pending = None;
         }
         // Repaint at display rate while a stream runs (frames are due every 16–33 ms).
         ctx.request_repaint();
@@ -969,6 +1131,63 @@ mod tests {
         }
         assert_eq!(open_streams, 0);
         assert_eq!(h.active_streams(), 0);
+    }
+
+    /// A recording plays from a resume point, reports where it is, steps 10 s, and
+    /// says Finished at the end instead of a lost stream.
+    #[test]
+    fn a_recording_resumes_seeks_and_finishes() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/clips/mpeg2_480i_ac3_20.ts");
+        if !path.is_file() {
+            assert!(
+                std::env::var_os("TVTUNERLINK_REQUIRE_CLIPS").is_none(),
+                "missing {}: run ci/make-test-clips.sh",
+                path.display()
+            );
+            eprintln!("SKIP: no clip");
+            return;
+        }
+        let ix = Arc::new(FileIndex::build(&path, &AtomicBool::new(false)).unwrap());
+        let len = ix.duration();
+        let ctx = egui::Context::default();
+        let mut p = Playback::new(quiet(), Instant::now());
+        p.play_file(
+            &path,
+            "Clip",
+            7,
+            Duration::from_secs(5),
+            Some(ix),
+            Instant::now(),
+        )
+        .unwrap();
+        let t = p.transport().unwrap();
+        assert!(t.is_file && t.can_seek);
+        assert_eq!(t.length, Some(len));
+        // Starts on the keyframe at or before the resume point.
+        assert!(t.position <= Duration::from_secs(5) && t.position >= Duration::from_secs(3));
+        drive(&mut p, &ctx, Duration::from_millis(1500));
+        let (id, at, ended) = p.file_progress().unwrap();
+        assert_eq!(id, 7);
+        assert!(!ended);
+        assert!(at >= Duration::from_secs(3), "{at:?}");
+        assert!(p.seek_step(1));
+        let after = p.file_progress().unwrap().1;
+        assert!(after >= at + Duration::from_secs(8), "{at:?} -> {after:?}");
+        // Past the end: lands on the last keyframe and plays out.
+        assert!(p.seek_to(Duration::from_secs(600)));
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end && !p.file_progress().unwrap().2 {
+            drive(&mut p, &ctx, Duration::from_millis(100));
+        }
+        let t = p.transport().unwrap();
+        assert!(t.ended, "the recording should finish");
+        assert_eq!(t.position, len);
+        assert!(
+            !matches!(p.state.phase(), Phase::Failed { .. }),
+            "not a lost stream"
+        );
+        p.stop(Instant::now());
     }
 
     fn t(lang: Option<&str>, vi: bool) -> Track {
