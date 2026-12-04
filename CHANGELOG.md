@@ -5,25 +5,29 @@
 The picture controls, the current program on the bar, and a time-grid guide in the
 channel list. Recordings that are already running ask before the window closes.
 
-- **Controls**: one row of icon buttons (36×36) with the old words as hover text. The
-  keys are unchanged. A gap separates playback from record and the channel buttons.
-  Mute, a fixed-width volume slider, the audio menu, and full screen are at the
-  right. Settings is a small gear at the top right.
-  About and Change tuner moved into Settings.
-- **Now playing**: the block between the icons and the volume controls is the
-  current program, from its start clock to its end clock, with the title clipped
-  inside. Blue is the rewind buffer (what you can watch or rewatch). Gray is the
-  rest of the show. A line marks playback: on the right edge of the blue when live,
-  inside the blue when behind. Click or drag inside the blue seeks and snaps to the
-  preceding keyframe. **Up next** is the following title. Hover says **Live** or
-  **Behind 1:05**. Paused, buffer full, and disk almost full stay as a note on the
-  block. A recording file says Playing or Paused and does not seek.
-- **Guide**: next to Favorites. It widens the channel list into a grid of program
-  blocks, from 30 minutes ago through the next two hours. The half-hour ruler stays
-  put while the channels scroll, and a line marks now. Click a block or the channel
-  name to select; double-click plays. Right-click a block to record it once or every
-  week. Finished
-  recordings still play from the list at the bottom.
+- **Controls**: two rows. The current program runs full width on top. Below it are
+  the buttons in groups with dividers: playback and a **LIVE** badge (red at live,
+  **−1:05 Go live** when behind, a click jumps back), **CH** up and down with **Last**
+  (labelled with the channel it returns to), and **Record** (a red dot; it reads
+  Recording while it runs). Then comes the channel playing with what's on next, and on
+  the right **Guide**, **Recordings**, mute, volume, the audio menu, and full screen.
+  The LIVE badge keeps one width so nothing after it moves. The keys are unchanged.
+  Settings is a small gear at the top right; About and Change tuner moved into it.
+- **Now playing**: the top row is the current program, from its start clock to its
+  end clock, with the title inside. Blue is the rewind buffer (what you can watch or
+  rewatch). Gray is the rest of the show. A line marks playback. Click or drag inside
+  the blue seeks and snaps to the preceding keyframe. Paused, buffer full, and disk
+  almost full show as a note on it. A recording file says Playing or Paused and does
+  not seek.
+- **Guide** (G): a drawer above the controls, the width of the window, so the video
+  keeps its width. It shows every channel from the current half hour, as many half
+  hours as fit (90 minutes to 6 hours), with a line at now. The ruler stays put while
+  the channels scroll. Click a block or a channel name to select; double-click plays.
+  Right-click a block to record it once or every week. **Recordings** is the
+  drawer's other tab: a table of what's scheduled, recording, done, missed or failed,
+  newest first, with Play for finished files. Esc closes the drawer.
+- **Channel list**: the title is truncated before the HD badge and the star, so they
+  no longer draw over it. The codec moved to the row's hover text.
 - **Recording**: a red dot sits on the channel being recorded, in the list and on the
   record icon while that channel is on screen. Closing the window during a recording
   asks first. Quitting stops the capture, syncs the partial file, and marks the slot

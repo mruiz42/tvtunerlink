@@ -8,21 +8,25 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > Inc., used here only to describe compatibility.
 
 ## Features (0.3)
-- **Controls** under the picture are icons. Stop, pause, ±10 seconds, and Live sit
-  on the left, then a gap, then record, channel up and down, and back. Mute, the
-  volume slider, the audio
-  track menu, and full screen sit on the right. Settings is a gear in the top
-  right; About and Change tuner are inside it.
-- **Now playing** is the block in the middle of that bar. It runs from the start
-  of the current program to the end, with the title and both clocks. Blue is the
-  part you can watch or rewatch; the rest is gray. A line marks where playback is.
-  Click or drag inside the blue to seek; it lands on a keyframe. **Up next** sits
-  beside the block. Hover says **Live** or **Behind 1:05**. A recording file says
-  Playing or Paused and does not seek.
-- **Guide** sits next to Favorites. It widens the channel list into a time grid, from
-  half an hour ago through the next two hours, with a line at the current time.
-  Right-click a program to record it once or every week. Finished recordings play
-  from the list at the bottom.
+- **Controls** under the picture are two rows. The top row is the current program,
+  full width. The bottom row holds the buttons in groups: stop, pause, ±10 seconds and
+  a **LIVE** badge (red at live; when behind it reads **−1:05 Go live** and a click
+  returns to live), then **CH** up and down with **Last** (the channel you came from),
+  then **Record**. Next comes the channel playing and what's on next. On the right are
+  **Guide**, **Recordings**, mute, volume, the audio track menu and full screen.
+  Settings is a gear in the top right; About and Change tuner are inside it.
+- **Now playing** is the top row. It runs from the start of the current program to
+  the end, with the title and both clocks. Blue is the part you can watch or rewatch;
+  the rest is gray. A line marks where playback is. Click or drag inside the blue to
+  seek; it lands on a keyframe. A recording file says Playing or Paused and does not
+  seek.
+- **Guide** (G) opens a drawer above the controls, the width of the window: every
+  channel against time from the current half hour, as many hours as fit. Double-click
+  a program to watch that channel; right-click it to record once or every week.
+  **Recordings** is the drawer's other tab: what's scheduled, running and finished,
+  with Play for finished files. Esc or the button again closes it.
+- **Channel list** rows show the number, name, what's on now, HD and a star. The
+  codec is in the row's hover text.
 - **While recording**: the channel row (and the record icon, when that channel is on
   screen) shows a red dot. Closing the window asks before it stops the capture and
   keeps the file saved so far.
@@ -83,6 +87,7 @@ the paid 14-day guide, and copy-protected channels are not in this release.
 | A | next audio track |
 | F, double-click the picture | full screen (Esc leaves) |
 | S | stop |
+| G | guide (Esc closes) |
 | Ctrl/⌘ + F | search |
 
 ## Install
