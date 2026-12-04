@@ -3,7 +3,9 @@
 //! No account is about three days of listings. The paid 14-day guide is not used. Fetch
 //! failures stay in this module — live TV must keep working when the guide is down.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use flate2::read::GzDecoder;
@@ -60,37 +62,119 @@ pub struct Program {
 pub struct Guide {
     pub channels: Vec<GuideChannel>,
     pub programs: Vec<Program>,
+    /// Per guide number, the indices of its programmes sorted by start. Built on the
+    /// first lookup of each number: the UI asks for every channel on every frame, and a
+    /// full scan of three days of listings each time made the picture stutter.
+    memo: Memo,
+}
+
+/// Lookup cache for [`Guide`]. Not part of its value: clones start empty and it never
+/// affects equality.
+#[derive(Default)]
+struct Memo {
+    built_for: std::sync::Mutex<MemoInner>,
+}
+
+#[derive(Default)]
+struct MemoInner {
+    /// `(channels.len(), programs.len())` the entries were built for; a mismatch (the
+    /// public fields were changed) empties it.
+    sizes: (usize, usize),
+    by_number: HashMap<String, Arc<[usize]>>,
+}
+
+impl Clone for Memo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Memo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Memo {}
+
+impl std::fmt::Debug for Memo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memo")
+    }
 }
 
 impl Guide {
-    pub fn for_number(&self, guide_number: &str) -> Vec<&Program> {
+    pub fn new(channels: Vec<GuideChannel>, programs: Vec<Program>) -> Self {
+        Self {
+            channels,
+            programs,
+            memo: Memo::default(),
+        }
+    }
+
+    /// Indices into `programs` for this guide number, sorted by start.
+    fn indices(&self, guide_number: &str) -> Arc<[usize]> {
+        let mut g = self
+            .memo
+            .built_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sizes = (self.channels.len(), self.programs.len());
+        if g.sizes != sizes {
+            *g = MemoInner {
+                sizes,
+                by_number: HashMap::new(),
+            };
+        }
+        if let Some(hit) = g.by_number.get(guide_number) {
+            return Arc::clone(hit);
+        }
         let ids: Vec<&str> = self
             .channels
             .iter()
             .filter(|c| c.matches(guide_number))
             .map(|c| c.id.as_str())
             .collect();
-        let mut list: Vec<&Program> = self
+        let mut list: Vec<usize> = self
             .programs
             .iter()
-            .filter(|p| ids.iter().any(|id| *id == p.channel_id) || p.channel_id == guide_number)
+            .enumerate()
+            .filter(|(_, p)| {
+                ids.iter().any(|id| *id == p.channel_id) || p.channel_id == guide_number
+            })
+            .map(|(i, _)| i)
             .collect();
-        list.sort_by_key(|p| p.start);
+        list.sort_by_key(|&i| self.programs[i].start);
+        let list: Arc<[usize]> = list.into();
+        g.by_number
+            .insert(guide_number.to_string(), Arc::clone(&list));
         list
+    }
+
+    pub fn for_number(&self, guide_number: &str) -> Vec<&Program> {
+        self.indices(guide_number)
+            .iter()
+            .map(|&i| &self.programs[i])
+            .collect()
     }
 
     /// The programme on now, if the listings cover this channel.
     pub fn on_now(&self, guide_number: &str, now: i64) -> Option<&Program> {
-        self.for_number(guide_number)
-            .into_iter()
-            .filter(|p| p.start <= now && now < p.stop)
-            .max_by_key(|p| p.start)
+        let idx = self.indices(guide_number);
+        let begun = idx.partition_point(|&i| self.programs[i].start <= now);
+        // Newest start first: the first that still runs is the one on now.
+        idx[..begun]
+            .iter()
+            .rev()
+            .map(|&i| &self.programs[i])
+            .find(|p| now < p.stop)
     }
 
     /// On now, then what's next. Capped so the window stays a list, not a grid.
     pub fn upcoming(&self, guide_number: &str, now: i64, limit: usize) -> Vec<&Program> {
-        self.for_number(guide_number)
-            .into_iter()
+        self.indices(guide_number)
+            .iter()
+            .map(|&i| &self.programs[i])
             .filter(|p| p.stop > now)
             .take(limit)
             .collect()
@@ -98,9 +182,11 @@ impl Guide {
 
     /// Programmes that overlap `[start, end)`.
     pub fn covering(&self, guide_number: &str, start: i64, end: i64) -> Vec<&Program> {
-        self.for_number(guide_number)
-            .into_iter()
-            .filter(|p| p.start < end && p.stop > start)
+        self.indices(guide_number)
+            .iter()
+            .map(|&i| &self.programs[i])
+            .take_while(|p| p.start < end)
+            .filter(|p| p.stop > start)
             .collect()
     }
 }
@@ -224,7 +310,7 @@ pub fn parse_xmltv(xml: &str) -> Guide {
             }
         }
     }
-    Guide { channels, programs }
+    Guide::new(channels, programs)
 }
 
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
@@ -379,6 +465,84 @@ mod tests {
         // 20:00 UTC is 12:00 at UTC−8, so KQED is on.
         assert_eq!(g.on_now("9.1", 20 * 3600).unwrap().title, "Noon Local");
         assert!(g.on_now("9.1", 0).is_none());
+    }
+
+    /// The old lookup: a full scan and sort per call.
+    fn scan<'a>(g: &'a Guide, n: &str) -> Vec<&'a Program> {
+        let ids: Vec<&str> = g
+            .channels
+            .iter()
+            .filter(|c| c.matches(n))
+            .map(|c| c.id.as_str())
+            .collect();
+        let mut list: Vec<&Program> = g
+            .programs
+            .iter()
+            .filter(|p| ids.iter().any(|id| *id == p.channel_id) || p.channel_id == n)
+            .collect();
+        list.sort_by_key(|p| p.start);
+        list
+    }
+
+    #[test]
+    fn indexed_lookups_match_a_full_scan() {
+        let channels = vec![
+            GuideChannel {
+                id: "I7.1.x".into(),
+                names: vec!["7.1 KTVU".into()],
+            },
+            GuideChannel {
+                id: "9.1".into(),
+                names: vec!["KQED".into()],
+            },
+        ];
+        // Interleaved, out of order, with an overlap and a gap; "5.1" has no channel
+        // entry and matches by programme channel id alone.
+        let mut programs = Vec::new();
+        for (k, ch) in ["I7.1.x", "9.1", "5.1"].iter().enumerate() {
+            for i in (0..40i64).rev() {
+                let start = i * 1800 + k as i64 * 600;
+                let stop = if i == 10 { start + 5400 } else { start + 1800 };
+                if i != 20 {
+                    programs.push(Program {
+                        channel_id: (*ch).into(),
+                        title: format!("{ch} {i}"),
+                        start,
+                        stop,
+                    });
+                }
+            }
+        }
+        let g = Guide::new(channels, programs);
+        for n in ["7.1", "9.1", "5.1", "2.1"] {
+            let all = scan(&g, n);
+            assert_eq!(g.for_number(n), all);
+            for now in (-1000..80_000).step_by(450) {
+                let want = all
+                    .iter()
+                    .copied()
+                    .filter(|p| p.start <= now && now < p.stop)
+                    .max_by_key(|p| p.start);
+                assert_eq!(g.on_now(n, now), want, "{n} at {now}");
+                let up: Vec<&Program> = all
+                    .iter()
+                    .copied()
+                    .filter(|p| p.stop > now)
+                    .take(3)
+                    .collect();
+                assert_eq!(g.upcoming(n, now, 3), up);
+                let cover: Vec<&Program> = all
+                    .iter()
+                    .copied()
+                    .filter(|p| p.start < now + 5400 && p.stop > now)
+                    .collect();
+                assert_eq!(g.covering(n, now, now + 5400), cover);
+            }
+        }
+        // A clone starts with an empty cache and gives the same answers.
+        let c = g.clone();
+        assert_eq!(c, g);
+        assert_eq!(c.for_number("7.1"), g.for_number("7.1"));
     }
 
     #[test]

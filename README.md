@@ -47,6 +47,8 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 - **Channel scan** lives in Settings. The first time a tuner has no channels, the app
   asks once whether to scan. A scan that is already running shows its percent in the
   top bar.
+- **Minimized**: sound keeps playing, and scheduled recordings still start and stop.
+  The picture catches up when the window comes back.
 
 ## Features (0.2)
 - **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
@@ -123,7 +125,9 @@ Downloads are on the [releases page](https://github.com/mruiz42/tvtunerlink/rele
 Each launch writes a log (the last one is kept as `tvtunerlink.prev.log`):
 `~/Library/Logs/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),
 `%LOCALAPPDATA%\tvtunerlink\logs` (Windows). **Logs contain your tuner's address**;
-check before attaching one to an issue.
+check before attaching one to an issue. If playback stutters, start the app with
+`TVTUNERLINK_STATS=1` set. The log then gets a line every 10 s with the UI frame time
+and the pictures shown, late and skipped, which shows where the time goes.
 
 Recordings and the guide cache live beside that, in the app data folder:
 `~/Library/Application Support/tvtunerlink` (macOS), `~/.local/state/tvtunerlink` (Linux),

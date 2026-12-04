@@ -361,6 +361,7 @@ impl Player {
         let mut threads = Vec::new();
         let (c, tr, ev) = (cancel.clone(), track_req.clone(), ev_tx.clone());
         let o = opts.clone();
+        let clock = Arc::clone(&audio);
         let seek_d = Arc::clone(&seek);
         threads.push(spawn("tv-demux", move || {
             while paused.load(Ordering::Relaxed) {
@@ -397,7 +398,7 @@ impl Player {
         let d = discarded.clone();
         let seek_v = Arc::clone(&seek);
         threads.push(spawn("tv-video", move || {
-            video_paced(setup_rx, seek_v, frame_tx, ev_tx, c, opts, d)
+            video_paced(setup_rx, seek_v, frame_tx, ev_tx, c, opts, d, clock)
         }));
         Self {
             discarded,
@@ -996,6 +997,7 @@ fn apply_seek(d: &mut Demuxer, audio: &AudioOut, adec: &mut Option<AudioDecoder>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_paced(
     setup: Receiver<(Codec, Option<ff::codec::Parameters>)>,
     seek: Arc<SeekCtrl>,
@@ -1004,6 +1006,7 @@ fn video_paced(
     cancel: Arc<AtomicBool>,
     opts: PlayerOpts,
     discarded: Arc<AtomicU64>,
+    audio: Arc<AudioOut>,
 ) {
     let Ok((codec, params)) = setup.recv() else {
         return;
@@ -1060,12 +1063,15 @@ fn video_paced(
             continue;
         }
         for f in out {
-            match send_frame_paced(&frames, f, &cancel, &seek.epoch, seen) {
+            match send_frame_paced(&frames, f, &cancel, &seek.epoch, seen, &audio) {
                 FrameSend::Queued => {
                     if first {
                         first = false;
                         let _ = ev.send(PlayerEvent::FirstFrame { at: Instant::now() });
                     }
+                }
+                FrameSend::Skipped => {
+                    discarded.fetch_add(1, Ordering::Relaxed);
                 }
                 FrameSend::Stale => {
                     // A seek arrived while this picture waited for the GUI.
@@ -1082,22 +1088,37 @@ fn video_paced(
 
 enum FrameSend {
     Queued,
+    /// Nobody took it in time (a hidden window, or it was already late): dropped so
+    /// the sound and the stream go on.
+    Skipped,
     /// The seek epoch moved; the picture was not shown.
     Stale,
     /// The GUI dropped the frame channel, or playback was cancelled.
     Closed,
 }
 
-/// Block until the GUI takes the frame. A hidden window stops this thread, and the
-/// demuxer behind it; the ingest thread keeps reading the tuner.
+/// How often a full frame queue is retried. Pictures are due every 16.7 ms at 60 fps;
+/// a long nap here leaves the GUI short of decoded pictures.
+const FRAME_RETRY: Duration = Duration::from_millis(3);
+/// A picture this far behind the sound would only be dropped by the GUI.
+const FRAME_LATE_US: i64 = 50_000;
+/// The GUI took nothing for this long while the sound plays: it isn't looking
+/// (minimized or hidden). Drop instead of stalling the demuxer, which feeds the audio.
+const FRAME_STUCK: Duration = Duration::from_millis(250);
+
+/// Wait while the GUI's queue is full, but never stall playback behind it: a picture
+/// that is late on the audio clock, or one the GUI hasn't made room for in
+/// [`FRAME_STUCK`], is skipped. While the sound is on hold (pause, a seek), it waits.
 fn send_frame_paced(
     frames: &SyncSender<Frame>,
     frame: Frame,
     cancel: &AtomicBool,
     epoch: &AtomicU64,
     seen: u64,
+    audio: &AudioOut,
 ) -> FrameSend {
     let mut frame = Some(frame);
+    let since = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return FrameSend::Closed;
@@ -1109,8 +1130,20 @@ fn send_frame_paced(
             Ok(()) => return FrameSend::Queued,
             Err(TrySendError::Disconnected(_)) => return FrameSend::Closed,
             Err(TrySendError::Full(back)) => {
+                let now = Instant::now();
+                if !audio.held() {
+                    // Far behind is not late but a new timeline (a splice, a loop):
+                    // the presenter resynchronises on those, so they are kept.
+                    let late = matches!(
+                        (back.pts_us, audio.clock.now(now)),
+                        (Some(p), Some(c)) if p < c - FRAME_LATE_US && p > c - crate::sync::JUMP
+                    );
+                    if late || now.saturating_duration_since(since) >= FRAME_STUCK {
+                        return FrameSend::Skipped;
+                    }
+                }
                 frame = Some(back);
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(FRAME_RETRY);
             }
         }
     }

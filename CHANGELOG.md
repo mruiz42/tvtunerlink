@@ -63,6 +63,34 @@ channel list. Recordings that are already running ask before the window closes.
   that, or finishing a scan, means it won't ask again. A tuner that already has
   channels is not asked. While a scan is running, the top bar shows the percent.
 
+### Fixed
+- **Choppy picture**: the channel list, the bar and the guide drawer looked up the
+  guide by scanning and sorting all three days of listings, for every channel, on
+  every frame. With a full lineup that took milliseconds per frame on the UI thread,
+  and the picture judders when frames are missed. With 80 channels the list's
+  "on now" alone took 2.4 ms per frame; a per-channel index built on first use takes
+  15 µs.
+- **Choppy picture**: live TV (through the rewind buffer) and recordings decoded a
+  picture, then waited for the window to take it, retrying only every 30 ms. That's
+  nearly two frames at 60 fps, which used up the half second of decoded pictures held
+  ahead. It now retries every 3 ms.
+- **Sound stops when minimized**: a minimized window takes no pictures. The decoder
+  waited for it, so the demuxer and the sound stopped too. Now a picture that is
+  already late, or that nothing has taken for 250 ms, is skipped (not while paused),
+  so sound and the stream go on. The pictures left from while it was hidden are
+  dropped on return instead of being taken for a timestamp jump, which flushed the
+  sound.
+- **Recordings while minimized**: the schedule, playback and progress saves ran only
+  while the window drew. They now run in eframe's logic step, which keeps going (about
+  10 times a second) while the window is minimized or hidden. A scheduled recording
+  starts and stops on time either way.
+- **No sound device**: nothing drained the sound, so disk-backed playback filled its
+  buffer and froze on the first second of picture. Without a device the sound is now
+  consumed silently in real time, and the picture plays.
+- `TVTUNERLINK_STATS=1` logs, every 10 s while playing, UI frame time (p50, p95, max),
+  pictures shown, late and skipped, and how often the sound ran dry. It's also logged
+  at debug level.
+
 ## 0.2.0 (Unreleased)
 
 Rewind, recording, and a program guide. The app still has to be open for a recording to run.
