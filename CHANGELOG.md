@@ -1,99 +1,73 @@
 # Changelog
 
-## 0.3.0 (Unreleased)
-
-The picture controls, the current program on the bar, and a time-grid guide in the
-channel list. Recordings that are already running ask before the window closes.
-
-- **Controls**: two rows. The current program runs full width on top. Below it are
-  the buttons in groups with dividers: playback and a **LIVE** badge (red at live,
-  **−1:05 Go live** when behind, a click jumps back), **CH** up and down with **Last**
-  (labelled with the channel it returns to), and **Record** (a red dot; it reads
-  Recording while it runs). Then comes the channel playing with what's on next, and on
-  the right **Guide**, **Recordings**, mute, volume, the audio menu, and full screen.
-  The LIVE badge keeps one width so nothing after it moves. The keys are unchanged.
-  Settings is a small gear at the top right; About and Change tuner moved into it.
-- **Now playing**: the top row is the current program, from its start clock to its
-  end clock, with the title inside. Blue is the rewind buffer (what you can watch or
-  rewatch). Gray is the rest of the show. A line marks playback. Click or drag inside
-  the blue seeks and snaps to the preceding keyframe. Paused, buffer full, and disk
-  almost full show as a note on it.
-- **Recordings seek**: a finished recording gets a keyframe index, built in the
-  background and cached as `<id>.idx`. It gives the real length and makes the file
-  seekable. While a recording plays, the top row covers the whole file, with elapsed
-  time and length; click or drag anywhere (a tooltip shows the time under the pointer).
-  ← / → move 10 seconds and Home goes to the start. A file that restarts its
-  timestamps partway (a splice) still adds up to one timeline, and 33-bit PTS
-  wraparound is handled. The end of the file reads Finished and holds the last frame
-  instead of reporting a lost stream; Play starts it again. The LIVE badge becomes
-  **Back to live**. The ring buffer and the file index now share one keyframe scanner.
-- **Resume and watched**: the place you stopped is saved (every 10 s, on stop, on
-  switching, on quit). Rows offer **Resume 0:12** and **Start over**. In the last
-  tenth (at most 2 minutes) a recording counts as watched.
-- **Recordings table**: Recording now, Upcoming and Finished sections. Columns are
-  channel (number and name), title, date and time range, length, size, and status
-  (New, Playing, Stopped at, Watched, Missed or Failed, with a progress bar). The
-  header shows the count, total size and free space.
-- **Delete** a finished, missed or failed recording after a confirmation. This removes
-  the `.ts`, `.json` and `.idx`, and stops it first if it is playing.
-- **Record the show**: Record uses the guide's current program for the name and the
-  end time. Without guide data it records an hour named after the channel.
-- `schedule.json` gains `channel_name`, `duration_secs`, `size_bytes`, `resume_secs`
-  and `watched`. Older files still load.
-- **Guide** (G): a drawer above the controls, the width of the window, so the video
-  keeps its width. It shows every channel from the current half hour, as many half
-  hours as fit (90 minutes to 6 hours), with a line at now. The ruler stays put while
-  the channels scroll. Click a block or a channel name to select; double-click plays.
-  Right-click a block to record it once or every week. **Recordings** is the
-  drawer's other tab: a table of what's scheduled, recording, done, missed or failed,
-  newest first. Each row has the button for its state: **■ Stop** while recording
-  (keeps the file so far; a weekly one still comes back next week), **Cancel**
-  before it starts, **▶ Play** when done (see Recordings table below). Esc closes the drawer.
-- **Stop a recording**: on the channel being recorded, Record reads **Stop
-  recording**. Before, a capture only ended at its end time or when the app quit.
-- **Toasts** sit above the controls on one line instead of covering the buttons.
-- **Channel list**: the title is truncated before the HD badge and the star, so they
-  no longer draw over it. The codec moved to the row's hover text.
-- **Recording**: a red dot sits on the channel being recorded, in the list and on the
-  record icon while that channel is on screen. Closing the window during a recording
-  asks first. Quitting stops the capture, syncs the partial file, and marks the slot
-  done. A recording that has not started does not ask.
-- **Minimized**: sound keeps playing when the window is minimized, and a recording
-  of the channel on screen keeps growing. Pictures the window is not drawing are
-  dropped so the reader keeps moving through the rewind buffer.
-- **Scan**: Scan channels is in Settings and still asks before it replaces the lineup.
-  The first time a connected tuner has no channels, the app offers to scan; dismissing
-  that, or finishing a scan, means it won't ask again. A tuner that already has
-  channels is not asked. While a scan is running, the top bar shows the percent.
-
 ## 0.2.0 (Unreleased)
 
-Rewind, recording, and a program guide. The app still has to be open for a recording to run.
+The first release after 0.1.0: rewind, recording, and a program guide. Draft notes
+for 0.1.1 and 0.3.0 were never released on their own, so they ship here. The app
+still has to be open for a recording to run.
 
-- **Rewind buffer**: the last 30 minutes of the channel you're watching, as short
-  files deleted from the front once the window is full. Space pauses (the buffer
-  keeps filling until it's full, then it stops and says so). Left/Right jump about
+- **Rewind**: the last 30 minutes of the channel you're watching, as short files
+  deleted from the front once the window is full. Space pauses (the buffer keeps
+  filling until it's full, then it stops and says so). Left and Right jump about
   10 seconds to the preceding keyframe and play from there at normal speed. Live
   playback stays about 1.5 seconds behind the newest bytes. The buffer is deleted
   when you change channel or stop, and it won't grow if the disk would drop under
   1 GB free.
-- **Recording**: record the channel you're watching (one capture), or another channel
-  when a tuner is free. A recording never takes the tuner away from a channel you just
-  started. Starts 30 seconds early and ends 2 minutes late. The file is
-  `{recordings}/{id}.ts` plus a JSON sidecar. Play a finished one from Guide.
-  Quit the app and a slot that comes due is marked missed.
-- **Guide**: SiliconDust's XMLTV listings (about 3 days; the paid 14-day guide is not
-  used), cached and refreshed when older than 12 hours. The channel row shows what's
-  on now. Guide lists now and upcoming for the selected channel; pick one to schedule
-  it. If the guide request fails, live TV still works.
-
-## 0.1.1 (Unreleased)
-
-Polish for the finished 0.1 watch-and-scan product:
-
-- App window icon (embedded) and packaging icons for macOS `.app` / Linux desktop entries.
-- README: 0.1.x framed as the finished watch+scan release (no “coming next” roadmap).
-- Windows “not yet tested on real hardware” caveat kept until a smoke pass is recorded.
+- **Minimized**: sound keeps playing when the window is minimized, and a recording
+  of the channel on screen keeps growing. Pictures the window is not drawing are
+  dropped so the reader keeps moving through the rewind buffer. A recording that
+  has not started still waits for the window.
+- **Controls**: two rows. The top row is the current program, full width, from its
+  start clock to its end clock, with the title inside. Blue is the rewind buffer
+  (what you can watch or rewatch); gray is the rest of the show. A line marks
+  playback. Click or drag inside the blue to seek; it lands on a keyframe. Paused,
+  buffer full, and disk almost full show as a note on it. The bottom row is grouped
+  with dividers: stop, pause, ±10 seconds, and a **LIVE** badge (red at live,
+  **−1:05 Go live** when behind, and a click jumps back). Then **CH** up and down
+  with **Last** (labelled with the channel it returns to), and **Record**. Then the
+  channel playing and what's on next. On the right: **Guide**, **Recordings**, mute,
+  volume, the audio menu, and full screen. The LIVE badge keeps one width so nothing
+  after it moves. Settings is a gear at the top right; About and Change tuner are
+  inside it. Toasts sit above the controls on one line.
+- **Guide** (G): SiliconDust's XMLTV listings (about 3 days; the paid 14-day guide
+  is not used), cached and refreshed when older than 12 hours. It opens as a drawer
+  above the controls, the width of the window, so the video keeps its width. Every
+  channel from the current half hour, as many half hours as fit (90 minutes to 6
+  hours), with a line at now. The ruler stays put while the channels scroll. Click
+  a block or a channel name to select; double-click plays. Right-click a block to
+  record it once or every week. Esc closes the drawer. If the guide request fails,
+  live TV still works.
+- **Recording**: Record uses the guide's current program for the name and the end
+  time (2 minutes late). Without guide data it records an hour named after the
+  channel. The channel you're watching shares that capture; another channel needs a
+  free tuner and will not take the tuner away from a channel you just started. A
+  scheduled slot starts 30 seconds early. On the channel being recorded, Record
+  reads **Stop recording**: one click stops it and keeps the file so far, and a
+  weekly recording still comes back next week. A red dot sits on that channel in
+  the list. Closing the window during a recording asks first. Quitting stops the
+  capture, syncs the partial file, and marks the slot done. A recording that has
+  not started does not ask. Quit the app and a slot that comes due is marked missed.
+  The file is `{recordings}/{id}.ts` plus a JSON sidecar.
+- **Recordings**: the drawer's other tab, in Recording now, Upcoming, and Finished.
+  Columns are channel, title, date and time, length, size, and status (New, Playing,
+  Stopped at, Watched, Missed, or Failed), and the header shows the count, total
+  size, and free space. A finished file gets a keyframe index, built in the
+  background and cached as `<id>.idx`, so it has a real length and can be seeked.
+  While it plays, the top row covers the whole file: click or drag anywhere, ← / →
+  move 10 seconds, and Home goes to the start. The end reads Finished and holds the
+  last frame. The LIVE badge becomes **Back to live**. Where you stopped is saved
+  (every 10 seconds, on stop, on switching, and on quit); a row offers **Resume**
+  and **Start over**, and the last tenth (at most 2 minutes) counts as watched.
+  Delete asks first, then removes the `.ts`, `.json`, and `.idx`. An older
+  `schedule.json` still loads.
+- **Channel list**: the title is truncated before the HD badge and the star. The
+  codec moved to the row's hover text.
+- **Scan**: Scan channels is in Settings and asks before it replaces the lineup.
+  The first time a connected tuner has no channels, the app offers to scan;
+  dismissing that, or finishing a scan, means it won't ask again. While a scan is
+  running, the top bar shows the percent.
+- **Window**: an embedded app icon, and packaging icons for the macOS `.app` and
+  Linux desktop entries.
 
 ## 0.1.0 (2026-12-02)
 

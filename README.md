@@ -7,47 +7,6 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
 > endorsed by or supported by SiliconDust. HDHomeRun is a trademark of SiliconDust USA,
 > Inc., used here only to describe compatibility.
 
-## Features (0.3)
-- **Controls** under the picture are two rows. The top row is the current program,
-  full width. The bottom row holds the buttons in groups: stop, pause, ±10 seconds and
-  a **LIVE** badge (red at live; when behind it reads **−1:05 Go live** and a click
-  returns to live), then **CH** up and down with **Last** (the channel you came from),
-  then **Record**. Next comes the channel playing and what's on next. On the right are
-  **Guide**, **Recordings**, mute, volume, the audio track menu and full screen.
-  Settings is a gear in the top right; About and Change tuner are inside it.
-- **Now playing** is the top row. It runs from the start of the current program to
-  the end, with the title and both clocks. Blue is the part you can watch or rewatch;
-  the rest is gray. A line marks where playback is. Click or drag inside the blue to
-  seek; it lands on a keyframe.
-- **Watching a recording**: the top row becomes the whole recording, with the time
-  played on the left and the length on the right. Click or drag anywhere to jump
-  there (the time under the pointer shows first); ← / → move 10 seconds and Home goes
-  to the start. It reads Paused, Finished, or Indexing… for a moment on an older
-  file. The LIVE badge turns into **Back to live**.
-- **Guide** (G) opens a drawer above the controls, the width of the window: every
-  channel against time from the current half hour, as many hours as fit. Double-click
-  a program to watch that channel; right-click it to record once or every week.
-  **Recordings** is the drawer's other tab, in three parts: Recording now, Upcoming
-  and Finished. Each row has the channel, title, date and time, length, size and
-  status. The header shows the count, the space used and the space free. Each state
-  has its buttons: **Stop** while it records (the file so far is kept), **Cancel**
-  before it starts, and **Play** once it's done. A partly watched show offers
-  **Resume 23:10** and **Start over** and shows a thin progress bar. **Delete** asks
-  first, then removes the file. Unwatched shows are marked New. Esc or the button
-  again closes the drawer.
-- **Record** takes the program on now: it is named after the show and stops when the
-  guide says the show ends (2 minutes late). With no guide data it records an hour.
-- **Resume**: where you stopped is saved every few seconds and when you leave. Near
-  the end, the recording counts as watched.
-- **Channel list** rows show the number, name, what's on now, HD and a star. The
-  codec is in the row's hover text.
-- **While recording**: the channel row shows a red dot, and on that channel the
-  Record button reads **Stop recording**: one click stops it and keeps the file.
-  Closing the window asks before it stops the capture and keeps the file saved so far.
-- **Channel scan** lives in Settings. The first time a tuner has no channels, the app
-  asks once whether to scan. A scan that is already running shows its percent in the
-  top bar.
-
 ## Features (0.2)
 - **Pause and rewind** the channel you're watching, up to 30 minutes. The buffer is a
   series of short files; the oldest is deleted when the window is full, so the cap
@@ -55,15 +14,45 @@ macOS, Linux and Windows. Type the tuner's IP address, pick a channel, watch.
   preceding keyframe and play from there at normal speed. Live sits about a second
   and a half behind the broadcast. If the buffer fills while paused, it stops and
   says "Buffer full" rather than erasing where you paused. It also stops growing if
-  the disk would drop under 1 GB free.
-- **Record** while the app is open: the channel you're watching shares that capture;
-  another channel needs a free tuner and will not kick you off the one you just
-  started. A slot starts 30 seconds early and ends 2 minutes late. Quitting the app
-  misses anything that comes due. Finished recordings play from Guide.
-- **Program guide** from SiliconDust (about 3 days of listings, no account upgrade).
-  The channel row shows what's on now; Guide lists now and upcoming for the selected
-  channel, and a program can be scheduled. The guide is cached and only refreshed
-  when it's older than 12 hours. If the guide can't be fetched, live TV still works.
+  the disk would drop under 1 GB free. Minimizing the window keeps the sound playing,
+  and a recording of the channel on screen keeps growing.
+- **Controls** under the picture are two rows. The top row is the current program,
+  full width. Blue is the part you can watch or rewatch; the rest is gray. Click or
+  drag inside the blue to seek; it lands on a keyframe. The bottom row holds the
+  buttons in groups: stop, pause, ±10 seconds and a **LIVE** badge (red at live; when
+  behind it reads **−1:05 Go live** and a click returns to live), then **CH** up and
+  down with **Last** (the channel you came from), then **Record**. Next comes the
+  channel playing and what's on next. On the right are **Guide**, **Recordings**,
+  mute, volume, the audio track menu and full screen. Settings is a gear in the top
+  right; About and Change tuner are inside it.
+- **Guide** (G) opens a drawer above the controls, the width of the window: every
+  channel against time from the current half hour, as many hours as fit. Listings
+  come from SiliconDust (about 3 days, no account upgrade), cached until they're
+  older than 12 hours. Double-click a program to watch that channel; right-click it
+  to record once or every week. If the guide can't be fetched, live TV still works.
+  Esc or the button again closes the drawer.
+- **Record** takes the program on now: it is named after the show and stops when the
+  guide says the show ends (2 minutes late). With no guide data it records an hour.
+  The channel you're watching shares that capture; another channel needs a free tuner
+  and will not kick you off the one you just started. A scheduled slot starts 30
+  seconds early. On that channel the Record button reads **Stop recording**: one
+  click stops it and keeps the file. The channel row shows a red dot. Closing the
+  window asks before it stops the capture. Quitting misses a slot that has not
+  started.
+- **Recordings** is the drawer's other tab, in three parts: Recording now, Upcoming
+  and Finished. Each row has the channel, title, date and time, length, size and
+  status. The header shows the count, the space used and the space free. **Stop**
+  while it records, **Cancel** before it starts, and **Play** once it's done. While
+  a recording plays, the top row is the whole file: click or drag anywhere to jump
+  (the time under the pointer shows first); ← / → move 10 seconds and Home goes to
+  the start. It reads Paused, Finished, or Indexing… for a moment on an older file.
+  The LIVE badge turns into **Back to live**. A partly watched show offers
+  **Resume 23:10** and **Start over**. **Delete** asks first, then removes the file.
+- **Channel list** rows show the number, name, what's on now, HD and a star. The
+  codec is in the row's hover text.
+- **Channel scan** lives in Settings. The first time a tuner has no channels, the app
+  asks once whether to scan. A scan that is already running shows its percent in the
+  top bar.
 
 ## Features (0.1.x)
 - **Connect by IP** (or `host:port`): no network discovery needed, so it works over a

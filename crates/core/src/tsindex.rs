@@ -517,8 +517,10 @@ impl FileIndex {
         if len != expect_len {
             return None;
         }
-        let keys = data[16..]
-            .chunks_exact(16)
+        // The length check above makes the trailing partial row empty.
+        let (rows, _) = data[16..].as_chunks::<16>();
+        let keys = rows
+            .iter()
             .map(|c| Access {
                 offset: u64::from_le_bytes(c[..8].try_into().expect("8 bytes")),
                 pts_us: i64::from_le_bytes(c[8..].try_into().expect("8 bytes")),
