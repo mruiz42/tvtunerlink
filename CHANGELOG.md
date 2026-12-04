@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (Unreleased)
+## 0.2.0 (2026-12-04)
 
 The first release after 0.1.0: rewind, recording, and a program guide. Draft notes
 for 0.1.1 and 0.3.0 were never released on their own, so they ship here. The app
