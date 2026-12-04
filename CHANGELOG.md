@@ -14,9 +14,13 @@ still has to be open for a recording to run.
   when you change channel or stop, and it won't grow if the disk would drop under
   1 GB free.
 - **Minimized**: sound keeps playing when the window is minimized, and a recording
-  of the channel on screen keeps growing. Pictures the window is not drawing are
-  dropped so the reader keeps moving through the rewind buffer. A recording that
-  has not started still waits for the window.
+  of the channel on screen keeps growing. A picture the window hasn't taken for
+  250 ms, or one already late on the sound, is dropped so the reader keeps moving
+  through the rewind buffer (never while paused). When the window comes back, the
+  pictures from while it was hidden are dropped as late, and the sound isn't cut.
+  The schedule, playback and progress saves run in eframe's logic step, which keeps
+  going while the window is hidden, so a scheduled recording starts and stops on
+  time.
 - **Controls**: two rows. The top row is the current program, full width, from its
   start clock to its end clock, with the title inside. Blue is the rewind buffer
   (what you can watch or rewatch); gray is the rest of the show. A line marks
@@ -68,6 +72,16 @@ still has to be open for a recording to run.
   running, the top bar shows the percent.
 - **Window**: an embedded app icon, and packaging icons for the macOS `.app` and
   Linux desktop entries.
+- **Smooth playback**: guide lookups use a per-channel index built on first use.
+  The list, the bar and the guide drawer ask on every frame, and scanning all three
+  days of listings each time cost milliseconds per frame with a full lineup (with
+  80 channels, 2.4 ms for the list alone; now 15 µs). The decoder retries a full
+  picture queue every 3 ms instead of 30 ms.
+- **No sound device**: the sound is consumed silently in real time, so the picture
+  still plays (it used to freeze after the first second).
+- `TVTUNERLINK_STATS=1` logs, every 10 s while playing, UI frame time (p50, p95,
+  max), pictures shown, late and skipped, and how often the sound ran dry. It's also
+  logged at debug level.
 
 ## 0.1.0 (2026-12-02)
 
