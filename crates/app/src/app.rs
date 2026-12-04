@@ -44,6 +44,7 @@ struct Keys {
     left: bool,
     right: bool,
     guide: bool,
+    home: bool,
 }
 
 /// The audio-delay setting's range, ms.
@@ -142,6 +143,11 @@ pub struct App {
     quit_ready: bool,
     /// The tuner came back with an empty lineup and we have not asked to scan yet.
     scan_ask: bool,
+    /// A recording the user asked to delete, waiting for them to confirm.
+    delete_ask: Option<u64>,
+    /// The recording playing at the last save of its place: id, position, ended,
+    /// and when it was saved.
+    progress: Option<(u64, Duration, bool, Instant)>,
 }
 
 impl App {
@@ -209,6 +215,8 @@ impl App {
             quit_ask: false,
             quit_ready: false,
             scan_ask: false,
+            delete_ask: None,
+            progress: None,
         })
     }
 
@@ -392,6 +400,7 @@ impl App {
                 left: !typing_search && p(Key::ArrowLeft),
                 right: !typing_search && p(Key::ArrowRight),
                 guide: letter(Key::G),
+                home: !typing_search && p(Key::Home),
             }
         });
         if k.find {
@@ -413,6 +422,9 @@ impl App {
         }
         if k.guide {
             self.toggle_drawer(Drawer::Guide);
+        }
+        if k.home && self.playback.file_progress().is_some() {
+            self.playback.seek_to(Duration::ZERO);
         }
         if k.backspace {
             if self.entry.is_active(now) {
@@ -538,15 +550,36 @@ impl App {
                 .and_then(|n| self.dvr.up_next(n).map(|p| (p.title.clone(), p.start)))
         });
 
-        if let Some(behind) = program_block(
-            ui,
-            ui.available_width(),
-            TIMELINE_H,
-            transport.as_ref(),
-            show.as_ref(),
-            &mut self.scrub,
-        ) {
-            self.playback.seek_behind(behind);
+        match transport.as_ref() {
+            Some(t) if t.is_file => {
+                let title = self
+                    .playback
+                    .channel()
+                    .map(|c| c.guide_name.clone())
+                    .unwrap_or_default();
+                if let Some(at) = file_block(
+                    ui,
+                    ui.available_width(),
+                    TIMELINE_H,
+                    t,
+                    &title,
+                    &mut self.scrub,
+                ) {
+                    self.playback.seek_to(at);
+                }
+            }
+            _ => {
+                if let Some(behind) = program_block(
+                    ui,
+                    ui.available_width(),
+                    TIMELINE_H,
+                    transport.as_ref(),
+                    show.as_ref(),
+                    &mut self.scrub,
+                ) {
+                    self.playback.seek_behind(behind);
+                }
+            }
         }
         ui.add_space(2.0);
 
@@ -563,7 +596,15 @@ impl App {
             if icons::button(ui, playing, pause_tip, pause_icon, None).clicked() {
                 self.playback.toggle_pause();
             }
-            if icons::button(ui, can_seek, "Back 10 seconds (←)", Icon::Back10, None).clicked() {
+            if icons::button(
+                ui,
+                can_seek,
+                "Back 10 seconds (←). Home: start of a recording",
+                Icon::Back10,
+                None,
+            )
+            .clicked()
+            {
                 self.playback.seek_step(-1);
             }
             if icons::button(
@@ -578,7 +619,21 @@ impl App {
                 self.playback.seek_step(1);
             }
             ui.add_space(4.0);
-            if live_pill(ui, transport.as_ref()).clicked() {
+            let on_file = transport.as_ref().is_some_and(|t| t.is_file);
+            if on_file {
+                let back = self.selected.clone();
+                let tip = match &back {
+                    Some(n) => format!("Stop the recording and watch {n} live"),
+                    None => "Stop the recording and go back to live TV".into(),
+                };
+                if back_to_live_pill(ui, &tip).clicked() {
+                    self.save_progress(true);
+                    match back {
+                        Some(n) => self.play(&n),
+                        None => self.playback.stop(now),
+                    }
+                }
+            } else if live_pill(ui, transport.as_ref()).clicked() {
                 self.playback.jump_live();
             }
 
@@ -622,7 +677,8 @@ impl App {
             } else {
                 (
                     "Record",
-                    "Record this channel for an hour (the app has to stay open)",
+                    "Record the program on now, until it ends (an hour without guide \
+                     data). The app has to stay open.",
                 )
             };
             let r = icons::labeled(
@@ -646,11 +702,12 @@ impl App {
                 if c.is_drm() {
                     self.toast("Copy-protected channels can't be recorded".into());
                 } else {
-                    match self
-                        .dvr
-                        .record_for(&c.guide_number, &c.guide_name, 3600, false)
-                    {
-                        Ok(()) => self.toast(format!("Recording {}", c.guide_name)),
+                    match self.dvr.record_show(&c.guide_number, &c.guide_name) {
+                        Ok((title, Some(stop))) => self.toast(format!(
+                            "Recording {title} until {}",
+                            dvr::format_clock(stop)
+                        )),
+                        Ok((title, None)) => self.toast(format!("Recording {title} for an hour")),
                         Err(e) => self.toast(e),
                     }
                 }
@@ -756,8 +813,35 @@ impl App {
                 // What's on, in whatever room is left between the groups.
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    match self.playback.channel() {
-                        Some(c) => {
+                    let rec = self
+                        .playback
+                        .file_progress()
+                        .and_then(|(id, ..)| self.dvr.slots().iter().find(|s| s.id == id));
+                    match (self.playback.channel(), rec) {
+                        (_, Some(r)) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(&r.title).strong())
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                            let from = if r.channel_name.is_empty() {
+                                r.guide_number.clone()
+                            } else {
+                                format!("{} {}", r.guide_number, r.channel_name)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Recorded {} on {from}",
+                                        dvr::format_when(r.start)
+                                    ))
+                                    .weak(),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            );
+                        }
+                        (Some(c), None) => {
                             let name = if c.guide_number.is_empty() {
                                 c.guide_name.clone()
                             } else {
@@ -786,7 +870,7 @@ impl App {
                                 ));
                             }
                         }
-                        None => {
+                        (None, None) => {
                             ui.add(
                                 egui::Label::new(RichText::new("Nothing playing").weak())
                                     .selectable(false)
@@ -797,6 +881,105 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Play a finished recording from `at`, seeking with its index when it has one.
+    fn play_recording(&mut self, id: u64, at: Duration) {
+        let Some(r) = self.dvr.slots().iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        let Some(path) = r.path.clone() else { return };
+        self.save_progress(true);
+        let index = self.dvr.index(id);
+        if let Err(e) = self.playback.play_file(
+            std::path::Path::new(&path),
+            &r.title,
+            id,
+            at,
+            index,
+            Instant::now(),
+        ) {
+            self.toast(format!("Can't play {}: {e}", r.title));
+        }
+    }
+
+    /// Remember where the recording on screen is: every few seconds while it plays,
+    /// and once more (`now`) when it stops or another one starts. Near the end
+    /// counts as watched, and the next play starts over.
+    fn save_progress(&mut self, force: bool) {
+        let current = self.playback.file_progress();
+        // The recording that was playing stopped, or another one replaced it: it
+        // keeps the last place we saw.
+        if let Some((id, pos, watched, _)) = self.progress
+            && current.is_none_or(|(c, ..)| c != id)
+        {
+            self.dvr.set_progress(id, pos, watched);
+            self.progress = None;
+        }
+        let Some((id, pos, ended)) = current else {
+            return;
+        };
+        let length = self.playback.transport().and_then(|t| t.length);
+        let watched = ended || length.is_some_and(|l| near_end(pos, l));
+        let due = force
+            || watched
+            || self
+                .progress
+                .is_none_or(|p| p.3.elapsed() >= Duration::from_secs(10));
+        if due {
+            self.dvr.set_progress(id, pos, watched);
+            self.progress = Some((id, pos, watched, Instant::now()));
+        } else if let Some(p) = self.progress.as_mut() {
+            p.1 = pos;
+            p.2 = watched;
+        }
+    }
+
+    /// Confirm before a recording's file is deleted.
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.delete_ask else { return };
+        let Some(r) = self.dvr.slots().iter().find(|s| s.id == id).cloned() else {
+            self.delete_ask = None;
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete recording")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let size = r
+                    .size_bytes
+                    .map(|b| format!(" ({})", dvr::format_size(b)))
+                    .unwrap_or_default();
+                ui.label(format!("Delete “{}”{size}? This can't be undone.", r.title));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Delete").color(Color32::from_rgb(235, 110, 100)))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Keep").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.delete_ask = None;
+            if self.playback.file_progress().is_some_and(|(p, ..)| p == id) {
+                self.playback.stop(Instant::now());
+                self.progress = None;
+            }
+            match self.dvr.delete(id) {
+                Ok(title) => self.toast(format!("Deleted {title}")),
+                Err(e) => self.toast(e),
+            }
+        } else if cancel {
+            self.delete_ask = None;
+        }
     }
 
     fn stop_recording(&mut self, id: u64) {
@@ -1181,7 +1364,18 @@ impl App {
                 start,
                 stop,
                 weekly,
-            } => match self.dvr.schedule(&number, &title, start, stop, weekly) {
+            } => match self.dvr.schedule(
+                &number,
+                &self
+                    .list
+                    .get(&number)
+                    .map(|c| c.guide_name.clone())
+                    .unwrap_or_default(),
+                &title,
+                start,
+                stop,
+                weekly,
+            ) {
                 Ok(()) => self.toast(format!("Scheduled {title}")),
                 Err(e) => self.toast(e),
             },
@@ -1222,11 +1416,18 @@ impl App {
                     }
                 }
                 Drawer::Recordings => {
-                    ui.label(
-                        RichText::new("Recordings run while the app is open.")
-                            .small()
-                            .weak(),
+                    let st = self.dvr.storage();
+                    let mut line = format!(
+                        "{} recording{}  ·  {}",
+                        st.count,
+                        if st.count == 1 { "" } else { "s" },
+                        dvr::format_size(st.bytes)
                     );
+                    if let Some(free) = st.free {
+                        line.push_str(&format!("  ·  {} free", dvr::format_size(free)));
+                    }
+                    ui.label(RichText::new(line).small())
+                        .on_hover_text("Recordings run while the app is open.");
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1246,36 +1447,17 @@ impl App {
         match tab {
             Drawer::Guide => self.guide_grid(ui, scroll),
             Drawer::Recordings => {
-                let slots: Vec<SlotRow> = self
-                    .dvr
-                    .slots()
-                    .iter()
-                    .map(|s| SlotRow {
-                        id: s.id,
-                        number: s.guide_number.clone(),
-                        title: s.title.clone(),
-                        state: s.state,
-                        path: s.path.clone(),
-                        start: s.start,
-                        error: s.error.clone(),
-                    })
-                    .collect();
-                match recordings_table(ui, &slots) {
-                    Some(RecAction::Play { path, title }) => {
-                        if let Err(e) = self.playback.play_file(
-                            std::path::Path::new(&path),
-                            &title,
-                            Instant::now(),
-                        ) {
-                            self.toast(format!("Can't play {title}: {e}"));
-                        }
-                    }
+                let slots: Vec<device::Recording> = self.dvr.slots().to_vec();
+                let playing = self.playback.file_progress().map(|(id, ..)| id);
+                match recordings_table(ui, &slots, playing) {
+                    Some(RecAction::Play { id, at }) => self.play_recording(id, at),
                     Some(RecAction::Stop(id)) => self.stop_recording(id),
                     Some(RecAction::Cancel(id)) => {
                         if let Some(title) = self.dvr.cancel(id) {
                             self.toast(format!("Cancelled {title}"));
                         }
                     }
+                    Some(RecAction::Delete(id)) => self.delete_ask = Some(id),
                     None => {}
                 }
             }
@@ -1484,6 +1666,11 @@ impl App {
                 .into(),
         );
         m.insert("selected".into(), self.selected.clone().into());
+        if let Some(t) = self.playback.transport().filter(|t| t.is_file) {
+            m.insert("file_pos".into(), t.position.as_secs_f64().into());
+            m.insert("file_len".into(), t.length.map(|l| l.as_secs_f64()).into());
+            m.insert("file_ended".into(), t.ended.into());
+        }
         if let serde_json::Value::Object(scan) = self.scan.shot_fields() {
             m.extend(scan);
         }
@@ -1559,16 +1746,6 @@ fn tags(c: &Channel) -> Vec<String> {
         t.push("DRM".into());
     }
     t
-}
-
-struct SlotRow {
-    id: u64,
-    number: String,
-    title: String,
-    state: device::RecState,
-    path: Option<String>,
-    start: i64,
-    error: Option<String>,
 }
 
 struct Snap {
@@ -1656,6 +1833,45 @@ fn guide_window(now: i64, timeline_w: f32) -> (i64, i64) {
     let steps =
         ((timeline_w / GUIDE_HALF_HOUR_W).floor() as i64).clamp(GUIDE_MIN_STEPS, GUIDE_MAX_STEPS);
     (start, start + steps * GUIDE_STEP)
+}
+
+/// While a recording plays, the live badge's place offers the way back to live TV.
+fn back_to_live_pill(ui: &mut egui::Ui, tip: &str) -> egui::Response {
+    let visuals = ui.visuals().clone();
+    let galley = ui.painter().layout_no_wrap(
+        "Back to live".to_string(),
+        FontId::proportional(12.0),
+        visuals.strong_text_color(),
+    );
+    let w = (10.0 + 8.0 + 6.0 + galley.size().x + 10.0).max(LIVE_PILL_W);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, icons::HIT), Sense::click());
+    let pill = Rect::from_center_size(rect.center(), vec2(w, 24.0));
+    let fill = if resp.hovered() {
+        visuals.widgets.hovered.bg_fill
+    } else {
+        visuals.widgets.inactive.bg_fill
+    };
+    ui.painter().rect_filled(pill, CornerRadius::same(12), fill);
+    let dot = pos2(pill.left() + 14.0, pill.center().y);
+    ui.painter()
+        .circle_stroke(dot, 4.0, Stroke::new(1.5, icons::REC));
+    ui.painter().galley(
+        pos2(dot.x + 10.0, pill.center().y - galley.size().y / 2.0),
+        galley,
+        visuals.strong_text_color(),
+    );
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Within the last tenth of a recording, at most its last two minutes: that's
+/// watched, and the next play starts over instead of resuming at the credits.
+fn near_end(pos: Duration, length: Duration) -> bool {
+    if length.is_zero() {
+        return false;
+    }
+    let tail = (length / 10).min(Duration::from_secs(120));
+    pos >= length - tail
 }
 
 /// A thin divider between groups of controls.
@@ -2014,14 +2230,49 @@ fn rec_state(state: device::RecState) -> (&'static str, Color32) {
 
 /// What a button in the recordings table asks for.
 enum RecAction {
-    Play { path: String, title: String },
+    /// Play recording `id` from `at` (its resume point, or the start).
+    Play {
+        id: u64,
+        at: Duration,
+    },
     Stop(u64),
     Cancel(u64),
+    Delete(u64),
 }
 
-/// Scheduled and finished recordings, newest first. Each row's button fits its
-/// state: Stop while recording, Cancel before it starts, Play once there's a file.
-fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<RecAction> {
+/// How long a row is: the real length once indexed; while recording, so far;
+/// before, the scheduled window.
+fn rec_length(r: &device::Recording, now: i64) -> Option<Duration> {
+    use device::RecState::*;
+    match r.state {
+        Recording => Some(Duration::from_secs((now - r.start).max(0) as u64)),
+        Scheduled => Some(Duration::from_secs((r.end - r.start).max(0) as u64)),
+        _ => r.duration_secs.map(Duration::from_secs),
+    }
+}
+
+/// A thin bar under a finished recording: how much of it was watched.
+fn watched_bar(ui: &mut egui::Ui, frac: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 4.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(2), Color32::from_gray(60));
+    if frac > 0.0 {
+        let mut done = rect;
+        done.set_width(rect.width() * frac.clamp(0.0, 1.0));
+        ui.painter()
+            .rect_filled(done, CornerRadius::same(2), Color32::from_rgb(70, 130, 210));
+    }
+}
+
+/// Recordings in three groups: recording now, upcoming (soonest first), and
+/// finished (newest first). Each row has the buttons for its state. `playing` is
+/// the recording on screen, marked in its row.
+fn recordings_table(
+    ui: &mut egui::Ui,
+    slots: &[device::Recording],
+    playing: Option<u64>,
+) -> Option<RecAction> {
+    use device::RecState;
     if slots.is_empty() {
         ui.add_space(8.0);
         ui.label(
@@ -2033,68 +2284,308 @@ fn recordings_table(ui: &mut egui::Ui, slots: &[SlotRow]) -> Option<RecAction> {
         );
         return None;
     }
-    let mut order: Vec<&SlotRow> = slots.iter().collect();
-    order.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let now = crate::ingest::unix_now();
+    let mut live: Vec<&device::Recording> = slots
+        .iter()
+        .filter(|s| s.state == RecState::Recording)
+        .collect();
+    live.sort_by_key(|s| s.start);
+    let mut upcoming: Vec<&device::Recording> = slots
+        .iter()
+        .filter(|s| s.state == RecState::Scheduled)
+        .collect();
+    upcoming.sort_by_key(|s| s.start);
+    let mut finished: Vec<&device::Recording> = slots.iter().filter(|s| !s.is_open()).collect();
+    finished.sort_by_key(|s| std::cmp::Reverse(s.start));
     let mut action = None;
     egui::ScrollArea::vertical()
         .id_salt("recordings")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("recordings-grid")
-                .num_columns(5)
-                .spacing(vec2(16.0, 6.0))
-                .striped(true)
+                .num_columns(7)
+                .spacing(vec2(18.0, 8.0))
+                .min_col_width(0.0)
                 .show(ui, |ui| {
-                    for slot in order {
-                        let (state, color) = rec_state(slot.state);
-                        ui.label(RichText::new(&slot.number).monospace());
-                        ui.label(RichText::new(&slot.title).strong());
-                        ui.label(dvr::format_when(slot.start));
-                        let r = ui.label(RichText::new(state).color(color));
-                        if let Some(err) = &slot.error {
-                            r.on_hover_text(err);
+                    for (heading, rows) in [
+                        ("Recording now", &live),
+                        ("Upcoming", &upcoming),
+                        ("Finished", &finished),
+                    ] {
+                        if rows.is_empty() {
+                            continue;
                         }
-                        let playable = slot.path.is_some()
-                            && matches!(
-                                slot.state,
-                                device::RecState::Done | device::RecState::Missed
-                            );
-                        match slot.state {
-                            device::RecState::Recording => {
-                                if ui
-                                    .button("■ Stop")
-                                    .on_hover_text("Stop now and keep what's saved so far")
-                                    .clicked()
-                                {
-                                    action = Some(RecAction::Stop(slot.id));
-                                }
-                            }
-                            device::RecState::Scheduled => {
-                                if ui
-                                    .button("Cancel")
-                                    .on_hover_text("Remove it from the schedule")
-                                    .clicked()
-                                {
-                                    action = Some(RecAction::Cancel(slot.id));
-                                }
-                            }
-                            _ if playable => {
-                                if ui.button("▶ Play").clicked() {
-                                    action = Some(RecAction::Play {
-                                        path: slot.path.clone().unwrap_or_default(),
-                                        title: slot.title.clone(),
-                                    });
-                                }
-                            }
-                            _ => {
-                                ui.label("");
-                            }
-                        }
+                        ui.label(RichText::new(heading).strong().size(13.0));
                         ui.end_row();
+                        for r in rows.iter() {
+                            if let Some(a) = recording_row(ui, r, now, playing == Some(r.id)) {
+                                action = Some(a);
+                            }
+                            ui.end_row();
+                        }
                     }
                 });
         });
     action
+}
+
+/// One row: channel, title, when, length, size, status, buttons.
+fn recording_row(
+    ui: &mut egui::Ui,
+    r: &device::Recording,
+    now: i64,
+    playing: bool,
+) -> Option<RecAction> {
+    use device::RecState;
+    let mut action = None;
+    let channel = if r.channel_name.is_empty() {
+        r.guide_number.clone()
+    } else {
+        format!("{}  {}", r.guide_number, r.channel_name)
+    };
+    ui.label(RichText::new(channel).monospace().weak());
+    ui.horizontal(|ui| {
+        if playing {
+            ui.label(RichText::new("▶").color(Color32::from_rgb(110, 170, 240)))
+                .on_hover_text("Playing");
+        }
+        // Grid columns size to their content; a truncating label would shrink to "…".
+        ui.add(
+            egui::Label::new(RichText::new(&r.title).strong())
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+        );
+    });
+    ui.label(format!(
+        "{} – {}",
+        dvr::format_when(r.start),
+        dvr::format_clock(r.end)
+    ))
+    .on_hover_text("Includes the 30 s before and 2 min after the listing");
+    let length = rec_length(r, now);
+    ui.label(match length {
+        Some(d) if r.state == RecState::Recording => format!("{} so far", dvr::format_length(d)),
+        Some(d) => dvr::format_length(d),
+        None if r.path.is_some() => "…".into(),
+        None => "—".into(),
+    });
+    let size = match r.state {
+        RecState::Recording => r
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len()),
+        _ => r.size_bytes,
+    };
+    ui.label(size.map(dvr::format_size).unwrap_or_else(|| "—".into()));
+
+    // Status: the state, and for a finished recording how much was watched.
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let (state, color) = rec_state(r.state);
+        let resume = Duration::from_secs(r.resume_secs);
+        let watched_frac = match length {
+            _ if r.watched => 1.0,
+            Some(l) if !l.is_zero() => resume.as_secs_f32() / l.as_secs_f32(),
+            _ => 0.0,
+        };
+        let (text, color) = match r.state {
+            _ if playing => ("Playing".to_string(), Color32::from_rgb(110, 170, 240)),
+            RecState::Done | RecState::Missed if r.watched => ("Watched".to_string(), color),
+            RecState::Done | RecState::Missed if r.resume_secs > 0 => {
+                (format!("Stopped at {}", dvr::format_length(resume)), color)
+            }
+            RecState::Done => ("New".to_string(), Color32::from_rgb(110, 170, 240)),
+            _ => (state.to_string(), color),
+        };
+        let label = ui.add(
+            egui::Label::new(RichText::new(text).color(color))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+        );
+        if let Some(err) = &r.error {
+            label.on_hover_text(err);
+        }
+        if matches!(r.state, RecState::Done | RecState::Missed) && r.path.is_some() {
+            watched_bar(ui, watched_frac);
+        }
+    });
+
+    ui.horizontal(|ui| match r.state {
+        RecState::Recording => {
+            if ui
+                .button("■ Stop")
+                .on_hover_text("Stop now and keep what's saved so far")
+                .clicked()
+            {
+                action = Some(RecAction::Stop(r.id));
+            }
+        }
+        RecState::Scheduled => {
+            if ui
+                .button("Cancel")
+                .on_hover_text("Remove it from the schedule")
+                .clicked()
+            {
+                action = Some(RecAction::Cancel(r.id));
+            }
+        }
+        RecState::Done | RecState::Missed | RecState::Failed => {
+            if r.path.is_some() && r.state != RecState::Failed {
+                let resume = Duration::from_secs(r.resume_secs);
+                if r.resume_secs > 0 && !r.watched {
+                    if ui
+                        .button(format!("▶ Resume {}", dvr::format_length(resume)))
+                        .clicked()
+                    {
+                        action = Some(RecAction::Play {
+                            id: r.id,
+                            at: resume,
+                        });
+                    }
+                    if ui.button("Start over").clicked() {
+                        action = Some(RecAction::Play {
+                            id: r.id,
+                            at: Duration::ZERO,
+                        });
+                    }
+                } else if ui.button("▶ Play").clicked() {
+                    action = Some(RecAction::Play {
+                        id: r.id,
+                        at: Duration::ZERO,
+                    });
+                }
+            }
+            if ui
+                .button("Delete")
+                .on_hover_text("Delete this recording from disk")
+                .clicked()
+            {
+                action = Some(RecAction::Delete(r.id));
+            }
+        }
+    });
+    action
+}
+
+/// The bar across the top of the controls while a recording plays: the whole
+/// recording, the part played, and the playhead. Click or drag anywhere to seek.
+/// Returns where to seek to.
+fn file_block(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    t: &crate::playback::Transport,
+    title: &str,
+    scrub: &mut Option<f32>,
+) -> Option<Duration> {
+    let (block, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(block, CornerRadius::same(3), Color32::from_rgb(48, 50, 56));
+    let weak = ui.visuals().weak_text_color();
+    let Some(len) = t.length.filter(|l| !l.is_zero()) else {
+        painter.text(
+            block.center(),
+            Align2::CENTER_CENTER,
+            format!("{title}  ·  Indexing…"),
+            FontId::proportional(12.0),
+            weak,
+        );
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        return None;
+    };
+    let len_s = len.as_secs_f32().max(0.001);
+    let shown = match *scrub {
+        Some(f) => len.mul_f32(f),
+        None => t.position.min(len),
+    };
+    let frac = (shown.as_secs_f32() / len_s).clamp(0.0, 1.0);
+    let x = block.left() + block.width() * frac;
+    painter.rect_filled(
+        Rect::from_min_max(block.min, pos2(x.max(block.left() + 2.0), block.bottom())),
+        CornerRadius::same(3),
+        Color32::from_rgb(48, 86, 140),
+    );
+    let clock = FontId::proportional(11.0);
+    let y = block.center().y;
+    let left = painter.layout_no_wrap(dvr::format_length(shown), clock.clone(), Color32::WHITE);
+    let right = painter.layout_no_wrap(dvr::format_length(len), clock, weak);
+    let (lw, rw) = (left.size().x, right.size().x);
+    painter.galley(
+        pos2(block.left() + 6.0, y - left.size().y / 2.0),
+        left,
+        Color32::WHITE,
+    );
+    painter.galley(
+        pos2(block.right() - 6.0 - rw, y - right.size().y / 2.0),
+        right,
+        weak,
+    );
+    let note = if t.ended {
+        Some(("Finished", Color32::from_rgb(110, 190, 120)))
+    } else if t.paused {
+        Some(("Paused", Color32::from_rgb(230, 170, 50)))
+    } else {
+        None
+    };
+    let mut text_left = block.left() + 6.0 + lw + 10.0;
+    let text_right = block.right() - 6.0 - rw - 10.0;
+    if let Some((n, c)) = note {
+        let g = painter.layout_no_wrap(n.to_string(), FontId::proportional(12.0), c);
+        if text_left + g.size().x < text_right {
+            let w = g.size().x;
+            painter.galley(pos2(text_left, y - g.size().y / 2.0), g, c);
+            text_left += w + 8.0;
+        }
+    }
+    if text_right - text_left > 12.0 {
+        let g = painter.layout_no_wrap(
+            title.to_string(),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+        painter
+            .with_clip_rect(Rect::from_min_max(
+                pos2(text_left, block.top()),
+                pos2(text_right, block.bottom()),
+            ))
+            .galley(pos2(text_left, y - g.size().y / 2.0), g, Color32::WHITE);
+    }
+    painter.vline(
+        x.clamp(block.left() + 1.0, block.right() - 1.0),
+        block.y_range(),
+        Stroke::new(1.5, Color32::from_rgb(235, 70, 70)),
+    );
+    let resp = ui
+        .interact(
+            block,
+            ui.scope_id().with("file-block"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let at_pointer =
+        |p: egui::Pos2| ((p.x - block.left()) / block.width().max(1.0)).clamp(0.0, 1.0);
+    let mut seek = None;
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            *scrub = Some(at_pointer(p));
+        }
+    } else if resp.drag_stopped() || resp.clicked() {
+        let f = scrub
+            .take()
+            .or_else(|| resp.interact_pointer_pos().map(at_pointer));
+        seek = f.map(|f| len.mul_f32(f));
+    } else {
+        *scrub = None;
+    }
+    if let Some(p) = resp.hover_pos() {
+        resp.on_hover_text_at_pointer(format!(
+            "Go to {}",
+            dvr::format_length(len.mul_f32(at_pointer(p)))
+        ));
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+    seek
 }
 
 /// One programme, drawn like a guide block. Gray is outside the rewind buffer.
@@ -2364,6 +2855,12 @@ impl eframe::App for App {
         for msg in self.tick_dvr(&ctx) {
             self.toast(msg);
         }
+        if let Some(id) = self.playback.file_needs_index()
+            && let Some(ix) = self.dvr.index(id)
+        {
+            self.playback.attach_index(id, ix);
+        }
+        self.save_progress(false);
         // Full screen: only the picture, until the mouse moves.
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             self.last_pointer_move = now;
@@ -2423,6 +2920,7 @@ impl eframe::App for App {
         }
         self.guard_close(&ctx);
         self.quit_dialog(&ctx);
+        self.delete_dialog(&ctx);
         self.scan_prompt(&ctx);
         self.about(&ctx);
         self.draw_toast(&ctx);
@@ -2430,6 +2928,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.save_progress(true);
         // A capture still running is stopped, synced, and marked done.
         self.dvr.stop_in_progress();
         // Free the tuner before the process goes.
@@ -2506,6 +3005,20 @@ mod tests {
             seek_at(&behind, 3_000, 3_600),
             Some(Duration::from_secs(600))
         );
+    }
+
+    #[test]
+    fn the_credits_count_as_watched() {
+        let hour = Duration::from_secs(3600);
+        assert!(!near_end(Duration::from_secs(3400), hour));
+        assert!(
+            near_end(Duration::from_secs(3480), hour),
+            "last two minutes"
+        );
+        let short = Duration::from_secs(30);
+        assert!(!near_end(Duration::from_secs(20), short));
+        assert!(near_end(Duration::from_secs(27), short), "last tenth");
+        assert!(!near_end(Duration::ZERO, Duration::ZERO));
     }
 
     #[test]

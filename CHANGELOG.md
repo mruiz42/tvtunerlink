@@ -17,8 +17,29 @@ channel list. Recordings that are already running ask before the window closes.
   end clock, with the title inside. Blue is the rewind buffer (what you can watch or
   rewatch). Gray is the rest of the show. A line marks playback. Click or drag inside
   the blue seeks and snaps to the preceding keyframe. Paused, buffer full, and disk
-  almost full show as a note on it. A recording file says Playing or Paused and does
-  not seek.
+  almost full show as a note on it.
+- **Recordings seek**: a finished recording gets a keyframe index, built in the
+  background and cached as `<id>.idx`. It gives the real length and makes the file
+  seekable. While a recording plays, the top row covers the whole file, with elapsed
+  time and length; click or drag anywhere (a tooltip shows the time under the pointer).
+  ← / → move 10 seconds and Home goes to the start. A file that restarts its
+  timestamps partway (a splice) still adds up to one timeline, and 33-bit PTS
+  wraparound is handled. The end of the file reads Finished and holds the last frame
+  instead of reporting a lost stream; Play starts it again. The LIVE badge becomes
+  **Back to live**. The ring buffer and the file index now share one keyframe scanner.
+- **Resume and watched**: the place you stopped is saved (every 10 s, on stop, on
+  switching, on quit). Rows offer **Resume 0:12** and **Start over**. In the last
+  tenth (at most 2 minutes) a recording counts as watched.
+- **Recordings table**: Recording now, Upcoming and Finished sections. Columns are
+  channel (number and name), title, date and time range, length, size, and status
+  (New, Playing, Stopped at, Watched, Missed or Failed, with a progress bar). The
+  header shows the count, total size and free space.
+- **Delete** a finished, missed or failed recording after a confirmation. This removes
+  the `.ts`, `.json` and `.idx`, and stops it first if it is playing.
+- **Record the show**: Record uses the guide's current program for the name and the
+  end time. Without guide data it records an hour named after the channel.
+- `schedule.json` gains `channel_name`, `duration_secs`, `size_bytes`, `resume_secs`
+  and `watched`. Older files still load.
 - **Guide** (G): a drawer above the controls, the width of the window, so the video
   keeps its width. It shows every channel from the current half hour, as many half
   hours as fit (90 minutes to 6 hours), with a line at now. The ruler stays put while
@@ -27,7 +48,7 @@ channel list. Recordings that are already running ask before the window closes.
   drawer's other tab: a table of what's scheduled, recording, done, missed or failed,
   newest first. Each row has the button for its state: **■ Stop** while recording
   (keeps the file so far; a weekly one still comes back next week), **Cancel**
-  before it starts, **▶ Play** when done. Esc closes the drawer.
+  before it starts, **▶ Play** when done (see Recordings table below). Esc closes the drawer.
 - **Stop a recording**: on the channel being recorded, Record reads **Stop
   recording**. Before, a capture only ended at its end time or when the app quit.
 - **Toasts** sit above the controls on one line instead of covering the buttons.

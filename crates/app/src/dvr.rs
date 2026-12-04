@@ -5,9 +5,11 @@
 //! watching shares that capture; a second channel needs a free tuner and never takes
 //! the one they just started.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 
 use device::{
-    CancelToken, Device, Guide, Program, RecState, Recording, StreamOpts, TunerStream,
+    CancelToken, Device, FileIndex, Guide, Program, RecState, Recording, StreamOpts, TunerStream,
     cache_is_stale, can_start, due, fetch_xmltv, mark_missed, next_week, overlaps, pad_window,
     parse_xmltv, store_cache, with_duration,
 };
@@ -45,6 +47,19 @@ struct RecJob {
     done: Receiver<std::result::Result<(), String>>,
 }
 
+/// A finished recording being indexed (or its cached index being read).
+struct IndexJob {
+    id: u64,
+    done: Receiver<Option<Arc<FileIndex>>>,
+}
+
+/// Recordings on disk, for the Recordings header.
+pub struct Storage {
+    pub count: usize,
+    pub bytes: u64,
+    pub free: Option<u64>,
+}
+
 struct TeeLink {
     id: u64,
     tee: Arc<Mutex<Option<TeeFile>>>,
@@ -63,6 +78,11 @@ pub struct Dvr {
     /// Slots we already told the user we can't start (tuner busy).
     warned: Vec<u64>,
     dirty: bool,
+    index_jobs: Vec<IndexJob>,
+    /// Indexes of finished recordings, kept for playback once read.
+    indexes: Vec<(u64, Arc<FileIndex>)>,
+    /// Recordings already indexed or tried this launch.
+    index_tried: HashSet<u64>,
 }
 
 /// What the scheduler needs for one pass, besides the lineup lookup.
@@ -95,6 +115,9 @@ impl Dvr {
             next_id,
             warned: Vec::new(),
             dirty: true,
+            index_jobs: Vec::new(),
+            indexes: Vec::new(),
+            index_tried: HashSet::new(),
         };
         dvr.save();
         dvr
@@ -226,6 +249,7 @@ impl Dvr {
     pub fn schedule(
         &mut self,
         guide_number: &str,
+        channel_name: &str,
         title: &str,
         start: i64,
         end: i64,
@@ -247,8 +271,8 @@ impl Dvr {
             end,
             weekly,
             state: RecState::Scheduled,
-            path: None,
-            error: None,
+            channel_name: channel_name.to_string(),
+            ..Recording::default()
         });
         self.dirty = true;
         self.save();
@@ -259,12 +283,148 @@ impl Dvr {
     pub fn record_for(
         &mut self,
         guide_number: &str,
+        channel_name: &str,
         title: &str,
         seconds: i64,
         weekly: bool,
     ) -> Result<(), String> {
         let now = unix_now();
-        self.schedule(guide_number, title, now, now + seconds.max(60), weekly)
+        self.schedule(
+            guide_number,
+            channel_name,
+            title,
+            now,
+            now + seconds.max(60),
+            weekly,
+        )
+    }
+
+    /// Record the program on now, from now until it ends, under its own title.
+    /// Without a guide listing it's an hour, named after the channel. Returns the
+    /// title and the listed end, for the message.
+    pub fn record_show(
+        &mut self,
+        guide_number: &str,
+        channel_name: &str,
+    ) -> Result<(String, Option<i64>), String> {
+        let now = unix_now();
+        match self.on_air(guide_number).map(|p| (p.title.clone(), p.stop)) {
+            Some((title, stop)) if stop > now + 60 => {
+                self.schedule(guide_number, channel_name, &title, now, stop, false)?;
+                Ok((title, Some(stop)))
+            }
+            _ => {
+                self.record_for(guide_number, channel_name, channel_name, 3600, false)?;
+                Ok((channel_name.to_string(), None))
+            }
+        }
+    }
+
+    /// Where a recording stopped playing, and whether it was watched to the end.
+    /// Saved at once: the caller calls this on stop and every few seconds.
+    pub fn set_progress(&mut self, id: u64, at: Duration, watched: bool) {
+        let Some(s) = self.slots.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let secs = if watched { 0 } else { at.as_secs() };
+        let seen = s.watched || watched;
+        if s.resume_secs == secs && s.watched == seen {
+            return;
+        }
+        s.resume_secs = secs;
+        s.watched = seen;
+        self.save();
+    }
+
+    /// Remove a finished, missed or failed recording: its file, sidecar, index, and
+    /// row. Returns its title.
+    pub fn delete(&mut self, id: u64) -> Result<String, String> {
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.id == id && !s.is_open())
+            .ok_or("Only a finished recording can be deleted")?;
+        if let Some(path) = self.slots[i].path.clone() {
+            let ts = PathBuf::from(&path);
+            match fs::remove_file(&ts) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Couldn't delete {path}: {e}")),
+            }
+            let _ = fs::remove_file(ts.with_extension("idx"));
+            let _ = fs::remove_file(ts.with_extension("json"));
+        }
+        let slot = self.slots.remove(i);
+        self.indexes.retain(|(k, _)| *k != id);
+        self.index_jobs.retain(|j| j.id != id);
+        self.save();
+        Ok(slot.title)
+    }
+
+    /// The keyframe index of a finished recording, once it's built or read.
+    pub fn index(&self, id: u64) -> Option<Arc<FileIndex>> {
+        self.indexes
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, ix)| Arc::clone(ix))
+    }
+
+    /// Finished recordings: how many, their size, and the disk's free space.
+    pub fn storage(&self) -> Storage {
+        let done: Vec<&Recording> = self
+            .slots
+            .iter()
+            .filter(|s| s.path.is_some() && !s.is_open())
+            .collect();
+        Storage {
+            count: done.len(),
+            bytes: done.iter().filter_map(|s| s.size_bytes).sum(),
+            free: device::ring::disk_free(&self.dir),
+        }
+    }
+
+    /// Index finished recordings that have no length yet (or whose index isn't
+    /// loaded), one thread each, so the list shows durations and playback can seek.
+    fn index_finished(&mut self) {
+        let todo: Vec<(u64, PathBuf)> = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s.state, RecState::Done | RecState::Missed))
+            .filter(|s| !self.index_tried.contains(&s.id))
+            .filter(|s| !self.jobs.iter().any(|j| j.id == s.id))
+            .filter_map(|s| s.path.as_ref().map(|p| (s.id, PathBuf::from(p))))
+            .collect();
+        for (id, ts) in todo {
+            self.index_tried.insert(id);
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new()
+                .name("rec-index".into())
+                .spawn(move || {
+                    let _ = tx.send(load_or_build_index(&ts));
+                });
+            self.index_jobs.push(IndexJob { id, done: rx });
+        }
+        let mut finished = Vec::new();
+        for j in &self.index_jobs {
+            if let Ok(r) = j.done.try_recv() {
+                finished.push((j.id, r));
+            }
+        }
+        for (id, ix) in finished {
+            self.index_jobs.retain(|j| j.id != id);
+            let Some(ix) = ix else { continue };
+            if let Some(s) = self.slots.iter_mut().find(|s| s.id == id) {
+                let secs = ix.duration().as_secs();
+                let size = ix.file_len();
+                if s.duration_secs != Some(secs) || s.size_bytes != Some(size) {
+                    s.duration_secs = Some(secs);
+                    s.size_bytes = Some(size);
+                    self.dirty = true;
+                }
+            }
+            self.indexes.retain(|(k, _)| *k != id);
+            self.indexes.push((id, ix));
+        }
     }
 
     /// Drive the schedule. `channel` looks up a lineup entry. Messages are for toasts.
@@ -303,6 +463,7 @@ impl Dvr {
             }
         }
         self.poll_jobs();
+        self.index_finished();
         let due_ids: Vec<u64> = due(&self.slots, now).iter().map(|s| s.id).collect();
         for id in due_ids {
             if let Some(msg) = self.try_start(id, drive, &channel) {
@@ -498,6 +659,23 @@ impl Dvr {
     }
 }
 
+/// The cached `.idx` beside a recording when it matches the file, else a fresh one
+/// (saved for next time). `None` when the file can't be read.
+fn load_or_build_index(ts: &Path) -> Option<Arc<FileIndex>> {
+    let len = fs::metadata(ts).ok()?.len();
+    let cache = ts.with_extension("idx");
+    if let Some(ix) = FileIndex::load(&cache, len) {
+        return Some(Arc::new(ix));
+    }
+    let ix = FileIndex::build(ts, &AtomicBool::new(false))
+        .map_err(|e| log::warn!("couldn't index {}: {e}", ts.display()))
+        .ok()?;
+    if let Err(e) = ix.save(&cache) {
+        log::warn!("couldn't save {}: {e}", cache.display());
+    }
+    Some(Arc::new(ix))
+}
+
 fn load_guide(cache: &Path, auth: Option<String>) -> Result<Guide, String> {
     let modified = fs::metadata(cache).and_then(|m| m.modified()).ok();
     if !cache_is_stale(modified, SystemTime::now())
@@ -582,6 +760,30 @@ pub fn format_clock(unix: i64) -> String {
 }
 
 /// Minutes and seconds, `1:05`.
+/// A length or a position in a recording: `4:05`, or `1:02:03` past an hour.
+pub fn format_length(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Bytes for people: `850 MB`, `2.1 GB`.
+pub fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let b = bytes as f64;
+    if b >= 100.0 * GB {
+        format!("{:.0} GB", b / GB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", (b / MB).max(1.0))
+    }
+}
+
 pub fn format_behind(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
@@ -658,7 +860,7 @@ mod tests {
     fn a_scheduled_recording_can_be_cancelled() {
         let (mut dvr, dir) = temp_dvr("cancel");
         let now = unix_now();
-        dvr.schedule("7.1", "News", now + 3600, now + 7200, true)
+        dvr.schedule("7.1", "KTVU", "News", now + 3600, now + 7200, true)
             .unwrap();
         let id = dvr.slots()[0].id;
         assert_eq!(dvr.stop(id), None, "not running, nothing to stop");
@@ -666,7 +868,7 @@ mod tests {
         assert!(dvr.slots().is_empty());
         // Gone from disk too, and the window is free again.
         assert!(Dvr::open(dir.clone()).slots().is_empty());
-        dvr.schedule("7.1", "News", now + 3600, now + 7200, false)
+        dvr.schedule("7.1", "KTVU", "News", now + 3600, now + 7200, false)
             .unwrap();
         let _ = fs::remove_dir_all(dir);
     }
@@ -675,7 +877,8 @@ mod tests {
     fn stopping_a_recording_keeps_it_and_the_next_week() {
         let (mut dvr, dir) = temp_dvr("stop");
         let now = unix_now();
-        dvr.schedule("7.1", "News", now, now + 3600, true).unwrap();
+        dvr.schedule("7.1", "KTVU", "News", now, now + 3600, true)
+            .unwrap();
         let id = dvr.slots()[0].id;
         // As the scheduler would when the capture starts.
         dvr.slots[0].state = RecState::Recording;
@@ -691,6 +894,44 @@ mod tests {
                 .any(|s| s.id != id && s.state == RecState::Scheduled),
             "next week is still set"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lengths_and_sizes_read_naturally() {
+        assert_eq!(format_length(Duration::from_secs(245)), "4:05");
+        assert_eq!(format_length(Duration::from_secs(3723)), "1:02:03");
+        assert_eq!(format_size(2_140_000_000), "2.1 GB");
+        assert_eq!(format_size(850_000_000), "850 MB");
+        assert_eq!(format_size(10), "1 MB");
+        assert_eq!(format_size(180_400_000_000), "180 GB");
+    }
+
+    #[test]
+    fn deleting_a_recording_removes_its_files_and_progress_is_kept() {
+        let (mut dvr, dir) = temp_dvr("delete");
+        let now = unix_now();
+        dvr.schedule("7.1", "KTVU", "News", now, now + 3600, false)
+            .unwrap();
+        let id = dvr.slots()[0].id;
+        assert!(dvr.delete(id).is_err(), "still scheduled");
+        let ts = dir.join("recordings").join(format!("{id}.ts"));
+        fs::write(&ts, b"x").unwrap();
+        fs::write(ts.with_extension("idx"), b"x").unwrap();
+        fs::write(ts.with_extension("json"), b"x").unwrap();
+        dvr.slots[0].state = RecState::Done;
+        dvr.slots[0].path = Some(ts.display().to_string());
+        dvr.set_progress(id, Duration::from_secs(95), false);
+        let reopened = Dvr::open(dir.clone());
+        assert_eq!(reopened.slots()[0].resume_secs, 95);
+        assert_eq!(reopened.slots()[0].channel_name, "KTVU");
+        dvr.set_progress(id, Duration::from_secs(3000), true);
+        assert_eq!(dvr.slots()[0].resume_secs, 0, "watched starts over");
+        assert!(dvr.slots()[0].watched);
+        assert_eq!(dvr.delete(id).as_deref(), Ok("News"));
+        assert!(dvr.slots().is_empty());
+        assert!(!ts.exists() && !ts.with_extension("idx").exists());
+        assert!(!ts.with_extension("json").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

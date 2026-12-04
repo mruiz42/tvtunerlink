@@ -21,6 +21,7 @@ pub mod model;
 pub mod ring;
 pub mod schedule;
 pub mod stream;
+pub mod tsindex;
 
 pub use addr::{AddrError, Host};
 pub use api::{Device, Error};
@@ -34,3 +35,4 @@ pub use schedule::{
     pad_window,
 };
 pub use stream::{CancelToken, StreamOpts, TuneError, TunerStream, with_duration};
+pub use tsindex::{Access, FileIndex, KeyIndexer};
